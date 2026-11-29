@@ -11,18 +11,25 @@
  * Queue dispatch runs on the in-process test pump inside the server child
  * (it inherits VITEST=true). The real-celld smoke exercises the production
  * native Queue consumer separately.
+ *
+ * CELLD_CALLBACK_SECRET is set, so the World declares queueAuthMode 'skip'
+ * and every flow-route delivery in the suite passes the handler's
+ * callback-secret check. world-testing's forged-request refusal tests run only
+ * for 'loopback' Worlds and skip here; test/queue.test.ts covers the refusals.
  */
 import { createTestSuite } from '@workflow/world-testing';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { startHarness, type Harness } from '../src/testing/http-harness.js';
 
 const SECRET = 'spec-test-secret';
+const CALLBACK_SECRET = 'spec-test-callback-secret';
 let harness: Harness;
 
 beforeAll(async () => {
   harness = await startHarness({ secret: SECRET });
   process.env.CELLD_FLEET_URL = harness.url;
   process.env.CELLD_WORLD_SECRET = SECRET;
+  process.env.CELLD_CALLBACK_SECRET = CALLBACK_SECRET;
 });
 
 afterAll(async () => {

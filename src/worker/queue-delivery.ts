@@ -1,5 +1,6 @@
 /** Internal delivery contract. No Request/Response objects cross the RPC boundary. */
 import {
+  CALLBACK_SECRET_HEADER,
   QUEUE_CLAIM_STALE_MS,
   queueOrphanName,
   validateNativeQueueEnvelope,
@@ -156,7 +157,7 @@ export async function deliverQueueMessage(
       'x-vqs-message-attempt': String(attempt),
     };
     if (env.WORKFLOW_CALLBACK_SECRET) {
-      headers['x-workflow-callback-secret'] = env.WORKFLOW_CALLBACK_SECRET;
+      headers[CALLBACK_SECRET_HEADER] = env.WORKFLOW_CALLBACK_SECRET;
     }
     const callback = await fetch(
       `${targetBaseUrl.replace(/\/$/, '')}/.well-known/workflow/v1/flow`,
