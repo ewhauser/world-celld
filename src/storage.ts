@@ -3,6 +3,7 @@ import {
   HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
+  InBandSupersededError,
   RunExpiredError,
   RunNotSupportedError,
   TooEarlyError,
@@ -13,6 +14,7 @@ import type {
   CreateEventParams,
   CreateEventRequest,
   Event,
+  EventListResponse,
   EventResult,
   GetEventParams,
   GetHookParams,
@@ -40,15 +42,15 @@ import {
   isStartHookId,
   ulidToDate,
   startHookId,
-  SPEC_VERSION_CURRENT,
   StepSchema,
   WaitSchema,
   WorkflowRunSchema,
 } from '@workflow/world';
 import { parse, stringify } from './vendor/shared/index.js';
 import { monotonicFactory } from 'ulid';
-import { requestedStartHook } from './apply-event.js';
+import { MAX_SUPPORTED_SPEC_VERSION, requestedStartHook } from './apply-event.js';
 import type {
+  EventListPage,
   ApplyEventErrorCode,
   ApplyEventFailure,
   ApplyEventOutcome,
@@ -83,11 +85,12 @@ export interface WorkflowRunDOStub {
   getRun(): Promise<RunReadOutcome<WorkflowRun | null>>;
   getStep(stepId: string): Promise<RunReadOutcome<Step | null>>;
   getEvent(eventId: string): Promise<RunReadOutcome<Event | null>>;
-  listEvents(params?: {
-    limit?: number;
-    cursor?: string;
-    sortOrder?: 'asc' | 'desc';
-  }): Promise<RunReadOutcome<{ data: Event[]; cursor: string | null; hasMore: boolean }>>;
+  listEvents(params?: { limit?: number; cursor?: string; sortOrder?: 'asc' | 'desc' }): Promise<
+    RunReadOutcome<
+      // Workers before spec 9 support list no snapshot.
+      Omit<EventListPage, 'snapshot'> & Partial<Pick<EventListPage, 'snapshot'>>
+    >
+  >;
   listSteps(params?: {
     limit?: number;
     cursor?: string;
@@ -111,6 +114,12 @@ export interface WorkflowRunDOStub {
 export interface WorkflowRunDONamespace {
   idFromName(name: string): DurableObjectIdLike;
   get(id: DurableObjectIdLike): WorkflowRunDOStub;
+  /**
+   * The run cells implement the spec 9 in-band writer fence. Set only when
+   * the connected worker said so: the World then creates spec 9 runs, which
+   * an older worker refuses.
+   */
+  readonly inBandFence?: boolean;
 }
 
 export interface DurableObjectIdLike {
@@ -223,6 +232,8 @@ const APPLY_EVENT_ERROR_CODES = new Set<string>([
   'RUN_EXPIRED',
   'TOO_EARLY',
   'RUN_NOT_SUPPORTED',
+  'IN_BAND_SUPERSEDED',
+  'IN_BAND_COUNT_REQUIRED',
 ] satisfies ApplyEventErrorCode[]);
 
 interface ApplyEventWireFailure {
@@ -240,6 +251,8 @@ interface ApplyEventWireFailure {
   conflictingRunId?: string;
   reason?: string;
   claimedBy?: HookTokenOwner;
+  seq?: number;
+  seqInBand?: number;
 }
 
 type ParsedApplyEventOutcome =
@@ -257,7 +270,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function validateOptionalNumber(
   outcome: Record<string, unknown>,
-  key: 'status' | 'retryAfter' | 'retryAfterSeconds' | 'runSpecVersion' | 'worldSpecVersion',
+  key:
+    | 'status'
+    | 'retryAfter'
+    | 'retryAfterSeconds'
+    | 'runSpecVersion'
+    | 'worldSpecVersion'
+    | 'seq'
+    | 'seqInBand'
+    | 'allocated',
   integer: boolean,
 ): void {
   const value = outcome[key];
@@ -322,6 +343,8 @@ function parseApplyEventOutcome(value: unknown): ParsedApplyEventOutcome {
     validateOptionalNumber(value, 'retryAfterSeconds', false);
     validateOptionalNumber(value, 'runSpecVersion', true);
     validateOptionalNumber(value, 'worldSpecVersion', true);
+    validateOptionalNumber(value, 'seq', true);
+    validateOptionalNumber(value, 'seqInBand', true);
     if (
       value.code === 'HOOK_FORCE_CLAIMED' &&
       (typeof value.token !== 'string' ||
@@ -358,6 +381,7 @@ function parseApplyEventOutcome(value: unknown): ParsedApplyEventOutcome {
   }
 
   if (value.ok !== true) malformedApplyEventOutcome('ok must be true or false');
+  validateOptionalNumber(value, 'allocated', true);
   if (!Array.isArray(value.releasedHooks)) {
     malformedApplyEventOutcome('releasedHooks must be an array');
   }
@@ -544,7 +568,16 @@ function throwOutcomeError(
     case 'TOO_EARLY':
       throw withCode(new TooEarlyError(outcome.message, { retryAfter: outcome.retryAfterSeconds }));
     case 'RUN_NOT_SUPPORTED':
-      throw withCode(new RunNotSupportedError(outcome.runSpecVersion ?? 0, SPEC_VERSION_CURRENT));
+      throw withCode(
+        new RunNotSupportedError(outcome.runSpecVersion ?? 0, MAX_SUPPORTED_SPEC_VERSION),
+      );
+    case 'IN_BAND_SUPERSEDED':
+      throw new InBandSupersededError(outcome.message, {
+        seq: outcome.seq,
+        seqInBand: outcome.seqInBand,
+      });
+    case 'IN_BAND_COUNT_REQUIRED':
+      throw new WorkflowWorldError(outcome.message, { status: 400, code: outcome.code });
     default: {
       const error = new WorkflowWorldError(outcome.message, {
         status: outcome.status,
@@ -569,6 +602,19 @@ const parseRun = (run: WorkflowRun): WorkflowRun => WorkflowRunSchema.parse(comp
 const parseStep = (step: Step): Step => StepSchema.parse({ ...compact(step), error: step.error });
 const parseHook = (hook: Hook): Hook => HookSchema.parse(compact(hook));
 const parseEvent = (event: Event): Event => EventSchema.parse(compact(event));
+
+function parseSnapshot(value: unknown): { seq: number; seqInBand: number } {
+  if (
+    !isRecord(value) ||
+    !Number.isSafeInteger(value.seq) ||
+    (value.seq as number) < 0 ||
+    !Number.isSafeInteger(value.seqInBand) ||
+    (value.seqInBand as number) < 0
+  ) {
+    throw new FleetTransportError('world-celld: malformed event list snapshot');
+  }
+  return { seq: value.seq as number, seqInBand: value.seqInBand as number };
+}
 
 function unwrapRead<T>(outcome: RunReadOutcome<T>): T {
   if (!outcome.ok) {
@@ -672,6 +718,17 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         data = CreateEventSchema.parse(compact(data));
         if (runId !== null && typeof runId !== 'string') {
           throw new WorkflowWorldError('runId must be a string or null', { status: 400 });
+        }
+        // Refused before any hook admission, as the run cell would refuse it.
+        if (
+          params?.inBand === true &&
+          data.eventType !== 'run_created' &&
+          params.expectedSeqInBand === undefined
+        ) {
+          throw new WorkflowWorldError(
+            `An in-band write to run ${runId} must carry expectedSeqInBand`,
+            { status: 400 },
+          );
         }
 
         // For run_created events, generate a runId server-side if absent.
@@ -941,6 +998,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           wait: outcome.wait,
           stepCreated: outcome.stepCreated,
           maxEvents: outcome.maxEvents,
+          ...(outcome.allocated === undefined ? {} : { allocated: outcome.allocated }),
           ...eventPage,
         };
       },
@@ -958,7 +1016,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         return parseEvent(event);
       },
 
-      async list(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
+      async list(params: ListEventsParams): Promise<EventListResponse> {
         const { runId } = params;
         const limit = params?.pagination?.limit ?? 100;
 
@@ -975,6 +1033,8 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           data: result.data.map(parseEvent),
           cursor: result.cursor,
           hasMore: result.hasMore,
+          ...(result.snapshot ? { snapshot: parseSnapshot(result.snapshot) } : {}),
+          ...(result.maxEvents === undefined ? {} : { maxEvents: result.maxEvents }),
         };
       },
 

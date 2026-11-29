@@ -7,6 +7,11 @@ export { QUEUE_CLAIM_STALE_MS } from './lifecycle.js';
 export const NATIVE_QUEUE_MAX_DELAY_SECONDS = 86_400;
 export const NATIVE_QUEUE_MAX_MESSAGE_BYTES = 128_000;
 export const MAX_QUEUE_SUSPENSIONS = 256;
+/**
+ * Spec 9 handoffs and holds behind a run's orchestrator per message. Neither
+ * is an attempt, so they get their own, much larger budget (world-local's).
+ */
+export const MAX_QUEUE_HANDOFFS = 10_000;
 /** Unconfirmed producer reservations must become recoverable after an interrupted send. */
 export const QUEUE_PUBLICATION_LEASE_MS = 5 * 60 * 1000;
 export const QUEUE_RESERVATION_GRACE_MS = 5 * 24 * 60 * 60 * 1000;
@@ -78,6 +83,55 @@ export interface NativeQueueEnvelope {
   /** Failed deliveries carried across suspension re-publishes. */
   deliveryFailures?: number;
   suspensionCount?: number;
+  /** Spec 9 handoffs and holds before delivery, counted apart from suspensions. */
+  handoffCount?: number;
+  /**
+   * Handler deliveries of this message before this broker message: its
+   * `meta.deliveryCount` is this plus the broker's attempts. Absent on
+   * envelopes from before it, which count `deliveryFailures` plus
+   * `suspensionCount` instead.
+   */
+  deliveryCount?: number;
+}
+
+/** Deliveries of `envelope` before the broker message carrying it. */
+export function priorDeliveries(envelope: NativeQueueEnvelope): number {
+  return (
+    envelope.deliveryCount ?? (envelope.deliveryFailures ?? 0) + (envelope.suspensionCount ?? 0)
+  );
+}
+
+/** Every delivery of a message, handoffs and redeliveries included (1 on the first). */
+export const DELIVERY_COUNT_HEADER = 'x-vqs-delivery-count';
+/** When the invocation running this delivery began (epoch ms), shared by its re-runs. */
+export const INVOCATION_STARTED_AT_HEADER = 'x-vqs-invocation-started-at';
+
+/**
+ * A handler's `{ timeoutSeconds }` result as the 503 body reports it.
+ * `singleOrchestrator` marks a message of a spec 9 run, whose result is
+ * read differently (see {@link redeliveredEnvelope}).
+ */
+export interface QueueSuspension {
+  timeoutSeconds: number;
+  singleOrchestrator?: true;
+}
+
+export function parseQueueSuspension(value: unknown): QueueSuspension | null {
+  if (value === null || typeof value !== 'object') return null;
+  const { timeoutSeconds, singleOrchestrator } = value as Record<string, unknown>;
+  if (typeof timeoutSeconds !== 'number') return null;
+  return singleOrchestrator === true ? { timeoutSeconds, singleOrchestrator } : { timeoutSeconds };
+}
+
+/**
+ * Whether the redelivery a suspension asks for counts toward `attempt`, the
+ * runtime's delivery cap. On a spec 9 run `{ timeoutSeconds: 0 }` is a
+ * handoff, which never counts, and any other delay does (a fence refusal's
+ * redelivery must reach the cap). Earlier runs keep this World's original
+ * rule: a suspension is not a failed attempt.
+ */
+export function suspensionCountsAsAttempt(suspension: QueueSuspension): boolean {
+  return suspension.singleOrchestrator === true && suspension.timeoutSeconds > 0;
 }
 
 /**
@@ -141,7 +195,13 @@ export function validateNativeQueueEnvelope(value: unknown): NativeQueueEnvelope
       'world-celld native queue envelope must contain exactly one payload source',
     );
   }
-  for (const field of ['notBefore', 'deliveryFailures', 'suspensionCount'] as const) {
+  for (const field of [
+    'notBefore',
+    'deliveryFailures',
+    'suspensionCount',
+    'handoffCount',
+    'deliveryCount',
+  ] as const) {
     if (value[field] !== undefined && !isNonNegativeSafeInteger(value[field])) {
       throw new TypeError(
         `world-celld native queue envelope ${field} must be a non-negative safe integer`,

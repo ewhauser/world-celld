@@ -14,11 +14,14 @@ self-hosted alternative to platform-specific Workflow backends.
 
 ## World protocol compatibility
 
-This adapter supports World spec v8 with the Workflow 5 stable packages. This is
-a breaking upgrade for applications using a v7 Workflow runtime: that runtime
-rejects a World advertising v8. This adapter also rejects event writes to runs
-stamped v7. Keep the v7 adapter and matching Workflow packages in place until
-those runs finish, then upgrade the application and adapter together.
+This adapter serves World spec v8 and v9 runs with the Workflow 5 stable
+packages, and creates spec v9 (single orchestrator) runs by default; see
+[Spec 9 runs](#spec-9-runs-single-orchestrator). Spec v8 was a breaking upgrade
+for applications using a v7 Workflow runtime: that runtime rejects a World
+advertising v8. This adapter also rejects event writes to runs stamped v7, and
+to runs stamped v10 or later. Keep the v7 adapter and matching Workflow
+packages in place until those runs finish, then upgrade the application and
+adapter together.
 
 Event slots are allocated in the same transaction that stores each event, so
 reads see a dense log and failed writes leave no gaps. No background sealing or
@@ -62,6 +65,52 @@ directly must `await` it, or switch to `createCelldWorld()`. If the capability
 probe fails for any reason other than a rejected secret, the World is still
 created with atomic starts disabled (a warning is logged); such starts fail
 with `START_HOOK_ADMISSION_DISABLED` rather than dropping the Hook.
+
+### Spec 9 runs (single orchestrator)
+
+Workflow's spec 9 engine drives each run from one orchestrator at a time,
+runs steps inline, and writes fewer events: a background step only runs its
+body, and an inline step is created by its first `step_started`. Workflow's
+own benchmarks put time to first step about 80% and per-step overhead about
+90% below spec 8. Against an in-process fleet with a 5 ms hop between the
+application and the fleet, a three-step sequential workflow here finishes in
+about 115 ms instead of 160 ms, with about 25% fewer events and fleet calls.
+
+The adapter mints spec 9 when the connected worker fences in-band writes:
+
+- **Storage.** Each run cell keeps a second counter beside its event sequence,
+  the positions allocated to the orchestrator's (in-band) writes. An in-band
+  write carrying a stale count is refused with `InBandSupersededError` (412)
+  in the same transaction, before it touches any state, and `events.list`
+  returns both counters (`snapshot`) read with the page. Out-of-band writes
+  (background steps, `resumeHook()`, `cancel()`) move only the event sequence.
+- **Queue.** Deliveries report `deliveryCount` and `invocationStartedAt`. On a
+  spec 9 run, `{ timeoutSeconds: 0 }` hands the message off (redelivered at
+  once, not counted as an attempt) and any other delay redelivers the same
+  message as an attempt. The run cell admits one orchestrator delivery at a
+  time: a wake that arrives while one runs is acknowledged and covered by a
+  re-run of the running delivery (up to 32, then a handoff), and a start,
+  legacy resume, `run.wakeUp()` or recovery message waits for its turn. The
+  fence keeps an overlap the gate's lease lets through correct.
+
+**Rollout.** Deploy the worker and its queue consumer across the fleet first.
+`createWorld()` (which `WORKFLOW_TARGET_WORLD=@ewhauser/world-celld` uses)
+probes the worker and creates spec 9 runs only against one that fences; the
+synchronous `createCelldWorld()` cannot probe, so it keeps creating spec 8
+runs. Then upgrade every application process that calls `start()`, resumes
+hooks, receives webhooks, cancels runs or consumes the queue. Until all of them
+run this release, set `WORKFLOW_SPEC_VERSION=8` on the upgraded ones.
+`WORKFLOW_SPEC_VERSION=8` is also the opt-out; runs already created as spec 9
+keep the spec 9 orchestrator. Spec 8 runs are unaffected either way.
+
+**Rollback floor.** Once spec 9 runs exist, do not roll the worker or the
+application back below this release: an older worker refuses writes to spec 9
+runs (`RunNotSupportedError`), and an older application cannot drive them.
+Reads still work and nothing is corrupted.
+
+Spec 10 (`experimental_rateLimit()`) is not supported yet: the adapter does
+not reserve rate limit slots, so `WORKFLOW_SPEC_VERSION=10` creates spec 9 runs
+with a one-time warning.
 
 Run listing accepts either a single status or an array of statuses (OR matching).
 An empty status array matches no runs.

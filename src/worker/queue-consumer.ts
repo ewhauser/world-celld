@@ -8,9 +8,11 @@
 
 import type { QueueDeliveryResult } from './queue-delivery.js';
 import {
+  MAX_QUEUE_HANDOFFS,
   MAX_QUEUE_SUSPENSIONS,
   QUEUE_CLAIM_STALE_MS,
   nativeQueueDelaySeconds,
+  priorDeliveries,
   validateNativeQueueEnvelope,
   type NativeQueueEnvelope,
 } from '../queue-protocol.js';
@@ -36,6 +38,7 @@ interface ServiceBinding {
     secret: string,
     envelope: NativeQueueEnvelope,
     attempt: number,
+    deliveryCount?: number,
   ): Promise<QueueDeliveryResult>;
 }
 
@@ -86,6 +89,7 @@ async function consume(message: NativeQueueMessage, env: QueueConsumerEnv): Prom
   }
 
   const attempt = (envelope.deliveryFailures ?? 0) + message.attempts;
+  const deliveryCount = priorDeliveries(envelope) + message.attempts;
   if (!env.WORLD_SECRET) {
     console.error('world-celld Queue consumer missing WORLD_SECRET');
     message.retry({ delaySeconds: backoffSeconds(attempt) });
@@ -94,7 +98,7 @@ async function consume(message: NativeQueueMessage, env: QueueConsumerEnv): Prom
 
   let response: Awaited<ReturnType<ServiceBinding['deliver']>>;
   try {
-    response = await env.WORLD_SERVICE.deliver(env.WORLD_SECRET, envelope, attempt);
+    response = await env.WORLD_SERVICE.deliver(env.WORLD_SECRET, envelope, attempt, deliveryCount);
   } catch (error) {
     console.error('world-celld Queue consumer could not reach the world service', error);
     message.retry({ delaySeconds: backoffSeconds(attempt) });
@@ -108,19 +112,36 @@ async function consume(message: NativeQueueMessage, env: QueueConsumerEnv): Prom
 
   if (response?.kind === 'suspend') {
     try {
+      // A spec 9 run's handoff (`0`) continues at once and is not an
+      // attempt; any other delay on such a run is one. Earlier runs keep the
+      // original rule: a suspension is not a failed attempt.
+      const singleOrchestrator = response.singleOrchestrator === true;
       const notBefore = queueDelayDeadline(
         Date.now(),
         response.timeoutSeconds,
-        1,
+        0,
         QUEUE_CLAIM_STALE_MS,
       );
-      const suspensionCount = (envelope.suspensionCount ?? 0) + 1;
-      if (notBefore !== null && suspensionCount <= MAX_QUEUE_SUSPENSIONS) {
+      // Handoffs and holds are not attempts, so they have their own budget
+      // and never use up the suspension cap a run's ordinary delays share.
+      const handoff =
+        response.held === true || (singleOrchestrator && response.timeoutSeconds === 0);
+      const suspensionCount = (envelope.suspensionCount ?? 0) + (handoff ? 0 : 1);
+      const handoffCount = (envelope.handoffCount ?? 0) + (handoff ? 1 : 0);
+      if (
+        notBefore !== null &&
+        suspensionCount <= MAX_QUEUE_SUSPENSIONS &&
+        handoffCount <= MAX_QUEUE_HANDOFFS
+      ) {
+        const countsAsAttempt = singleOrchestrator && response.timeoutSeconds > 0;
         await republish(env, {
           ...envelope,
           notBefore,
-          deliveryFailures: attempt - 1,
+          deliveryFailures: countsAsAttempt ? attempt : attempt - 1,
           suspensionCount,
+          ...(handoffCount > 0 ? { handoffCount } : {}),
+          // A message held back before its handler ran was not delivered.
+          deliveryCount: response.held ? deliveryCount - 1 : deliveryCount,
         });
         message.ack();
         return;

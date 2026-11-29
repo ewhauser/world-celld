@@ -3,7 +3,12 @@
  * DevKit. Modeled on vinnymac/worlds packages/world-cloudflare/src/index.ts
  * (Apache-2.0, see NOTICE).
  */
-import { SPEC_VERSION_CURRENT, type World } from '@workflow/world';
+import {
+  mintedSpecVersion,
+  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  type World,
+} from '@workflow/world';
 import { type CelldWorldConfig, type CelldWorldEnv, resolveConfig } from './config.js';
 import { createRemoteEnv } from './remote/namespaces.js';
 import { callFleetRoute } from './remote/rpc-client.js';
@@ -123,6 +128,13 @@ export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
   });
 
   const runStub = (runId: string) => env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName(runId));
+  const inBandFence = env.WORKFLOW_DB.inBandFence === true;
+  // This World serves spec 8 and 9 runs only: an opt-out to an older
+  // version (WORKFLOW_SPEC_VERSION=6 or 7) creates spec 8 runs, as before.
+  const minted = mintedSpecVersion(typeof process === 'undefined' ? {} : process.env, {
+    inBandFence,
+  });
+  const specVersion = minted >= SPEC_VERSION_SINGLE_ORCHESTRATOR ? minted : SPEC_VERSION_CURRENT;
   const retention: CelldRetentionAdmin = {
     getStatus: (runId) => runStub(runId).getCleanupStatus(),
     schedule: (runId) => {
@@ -147,11 +159,17 @@ export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
     ...queue,
     ...streamer,
     retention,
-    // Enables resilient start: runs are created at the current spec version,
-    // so the queue message carries runInput and run_started can bootstrap the
-    // run when run_created has not landed yet.
-    specVersion: SPEC_VERSION_CURRENT,
+    // New runs are spec 9 (single orchestrator) when the fleet fences in-band
+    // writes, and spec 8 otherwise; WORKFLOW_SPEC_VERSION=8 opts out. Either
+    // way the queue message carries runInput, so run_started can bootstrap the
+    // run when run_created has not landed yet (resilient start).
+    specVersion,
     capabilities: {
+      inBandFence,
+      // A fencing worker also serializes a spec 9 run's orchestrator
+      // deliveries (the run cell's orchestrator gate; the test pump delivers
+      // one message at a time).
+      maxConcurrency: inBandFence,
       atomicStartHook: { active: typeof env.WORKFLOW_INDEX.reserveStartHook === 'function' },
       // Retention lives in the index's token shards; an injected index must
       // opt in, since releasing a run's hooks would otherwise drop them.
@@ -187,14 +205,16 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
     timeoutMs: resolved.rpcTimeoutMs,
   };
   let active = false;
+  let inBandFence = false;
   try {
-    const capability = await callFleetRoute<{ active?: boolean } | null>(
+    const capability = await callFleetRoute<{ active?: boolean; inBandFence?: boolean } | null>(
       transport,
       '/v1/index/hooks/start-capability',
       [],
       { idempotent: true },
     );
     active = capability?.active === true;
+    inBandFence = capability?.inBandFence === true;
   } catch (error) {
     const status = (error as { status?: unknown }).status;
     // A rejected secret is a configuration error; every later call would fail too.
@@ -209,5 +229,8 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
       );
     }
   }
-  return createCelldWorld({ ...config, env: createRemoteEnv(transport, active) });
+  return createCelldWorld({
+    ...config,
+    env: createRemoteEnv(transport, active, { inBandFence }),
+  });
 }

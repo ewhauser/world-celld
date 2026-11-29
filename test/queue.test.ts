@@ -480,7 +480,8 @@ describe('Queue (celld native Queue integration)', () => {
       expect(body.timeoutSeconds).toBe(30);
     });
 
-    it.each([-1, 0, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_QUEUE_DELAY_SECONDS + 1])(
+    // `0` is valid: a spec 9 handoff, or "continue at once" on an earlier run.
+    it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_QUEUE_DELAY_SECONDS + 1])(
       'rejects invalid handler timeoutSeconds %s as a transient failure',
       async (timeoutSeconds) => {
         const handler = vi.fn<QueueMessageHandler>().mockResolvedValue({ timeoutSeconds });

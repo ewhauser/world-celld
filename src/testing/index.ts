@@ -40,7 +40,8 @@ export async function startDevFleet(options: HarnessOptions = {}): Promise<DevFl
         secret: string,
         envelope: Parameters<Harness['deliverQueueMessage']>[1],
         attempt: number,
-      ) => harness.deliverQueueMessage(secret, envelope, attempt),
+        deliveryCount?: number,
+      ) => harness.deliverQueueMessage(secret, envelope, attempt, deliveryCount),
     },
     WORLD_SECRET: options.secret,
   };

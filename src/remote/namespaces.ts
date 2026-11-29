@@ -155,13 +155,25 @@ async function listResolvedRuns(
   }
 }
 
-export function createRemoteEnv(transport: RpcTransport, atomicStartHooks = false): CelldWorldEnv {
+export interface RemoteEnvCapabilities {
+  /** The worker's run cells implement the spec 9 in-band writer fence. */
+  inBandFence?: boolean;
+}
+
+export function createRemoteEnv(
+  transport: RpcTransport,
+  atomicStartHooks = false,
+  capabilities: RemoteEnvCapabilities = {},
+): CelldWorldEnv {
   const runCatalog = makeNamespace<RunCatalogShardStub>(transport, 'run-catalog', RUN_CATALOG);
   const hookTokens = makeNamespace<HookTokenShardStub>(transport, 'hook-tokens', HOOK_TOKENS);
   const hookIds = makeNamespace<HookIdShardStub>(transport, 'hook-ids', HOOK_IDS);
   const workflowIndex = createWorkflowIndex({ runCatalog, hookTokens, hookIds });
   return {
-    WORKFLOW_DB: makeNamespace<WorkflowRunDOStub>(transport, 'runs', RUNS),
+    WORKFLOW_DB: {
+      ...makeNamespace<WorkflowRunDOStub>(transport, 'runs', RUNS),
+      ...(capabilities.inBandFence === true ? { inBandFence: true } : {}),
+    },
     WORKFLOW_STREAMS: makeStreamNamespace(transport),
     WORKFLOW_INDEX: {
       ...workflowIndex,

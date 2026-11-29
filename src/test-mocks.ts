@@ -9,7 +9,6 @@
 
 import {
   isTerminalWorkflowRunStatus,
-  slotToEventId,
   type Event,
   type Hook,
   type Step,
@@ -30,8 +29,12 @@ import {
   type StreamWriteResult,
 } from './stream-protocol.js';
 import {
-  applyEvent,
+  applyFencedEvent,
+  type EventListPage,
   finalizeEventPage,
+  persistEventLogCounters,
+  readEventLogCounters,
+  withEventLogSnapshot,
   hookClaimCancellationKey,
   type ApplyEventOutcome,
   type ApplyEventRequest,
@@ -143,14 +146,11 @@ class MockWorkflowRunDOStub {
   }
 
   private async applyEventSerial(request: ApplyEventRequest): Promise<ApplyEventOutcome> {
-    let eventSequence = (await this.store.get<number>('event_sequence')) ?? 0;
-    const outcome = await applyEvent(this.store, {
-      ...request,
-      nextEventId: () => slotToEventId(++eventSequence),
-      now: new Date(),
-    });
+    const counters = await readEventLogCounters(this.store);
+    const fenced = await applyFencedEvent(this.store, request, new Date(), counters);
+    const { outcome } = fenced;
     if (outcome.ok) {
-      await this.store.put('event_sequence', eventSequence);
+      await persistEventLogCounters(this.store, counters, fenced.counters);
       if (outcome.run) {
         outcome.indexPublicationExpiresAt = Date.now() + MAX_RUN_INDEX_PUBLICATION_LIFETIME_MS;
       }
@@ -230,20 +230,19 @@ class MockWorkflowRunDOStub {
     limit?: number;
     cursor?: string;
     sortOrder?: 'asc' | 'desc';
-  }): Promise<RunReadOutcome<{ data: Event[]; cursor: string | null; hasMore: boolean }>> {
-    return {
-      ok: true,
-      value: await listByPrefix<Event>(
-        this.store,
-        EVENT_KEY_PREFIX,
-        {
-          limit: params?.limit ?? 100,
-          cursor: params?.cursor,
-          sortOrder: params?.sortOrder ?? 'asc',
-        },
-        (event) => event.eventId,
-      ),
-    };
+  }): Promise<RunReadOutcome<EventListPage>> {
+    const counters = await readEventLogCounters(this.store);
+    const page = await listByPrefix<Event>(
+      this.store,
+      EVENT_KEY_PREFIX,
+      {
+        limit: params?.limit ?? 100,
+        cursor: params?.cursor,
+        sortOrder: params?.sortOrder ?? 'asc',
+      },
+      (event) => event.eventId,
+    );
+    return { ok: true, value: withEventLogSnapshot(page, counters) };
   }
 
   async listSteps(params?: {

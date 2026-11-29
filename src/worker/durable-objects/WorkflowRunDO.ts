@@ -17,7 +17,14 @@ import {
   WorkflowRunSchema,
 } from '@workflow/world';
 import {
-  applyEvent,
+  applyFencedEvent,
+  countersFrom,
+  EVENT_SEQUENCE_KEY,
+  type EventListPage,
+  type EventLogCounters,
+  IN_BAND_SEQUENCE_KEY,
+  withEventLogSnapshot,
+  persistEventLogCounters,
   requestedStartHook,
   START_HOOK_REFUSAL_KEY,
   type StartHookRefusal,
@@ -110,7 +117,6 @@ interface WorkflowRunDOEnv {
   clock?: () => number;
 }
 
-const EVENT_SEQUENCE_KEY = 'event_sequence';
 const STORAGE_BATCH_SIZE = 128;
 const PAYLOAD_DELETE_BATCH = STORAGE_BATCH_SIZE;
 const HOOK_MARKER_PAGE_SIZE = 64;
@@ -124,6 +130,15 @@ const QUEUE_PAYLOADS_PER_CLEANUP_PAGE = STORAGE_BATCH_SIZE;
 const CLEANUP_RETRY_MAX_MS = 60 * 60 * 1000;
 const MAX_DATE_MS = 8_640_000_000_000_000;
 const QUEUE_ORPHAN_KEY = 'queue-orphan';
+/** The spec 9 run's orchestrator delivery in flight, and the wakes coalesced into it. */
+const ORCHESTRATOR_GATE_KEY = 'orchestrator-gate';
+
+interface OrchestratorGate {
+  messageId: string;
+  expiresAt: number;
+  /** Orchestrator messages acknowledged while it ran, owed one re-run. */
+  coalesced: number;
+}
 const QUEUE_RESERVATION_KEY = 'queue-reservation';
 /** Run-scoped Queue idempotency state, one key per claim name, in the run's own cell. */
 const RUN_QUEUE_CLAIM_PREFIX = 'queue-claim:';
@@ -283,14 +298,21 @@ export class WorkflowRunDO extends DurableObject {
     storage: DurableObjectStorage | DurableObjectTransaction,
     now = this.now(),
     options?: { withEventSequence?: boolean },
-  ): Promise<{ cleanup?: CleanupRecord; tombstone: RunTombstone | null; eventSequence: number }> {
+  ): Promise<{
+    cleanup?: CleanupRecord;
+    tombstone: RunTombstone | null;
+    counters: EventLogCounters;
+  }> {
     const keys = [TOMBSTONE_KEY, CLEANUP_RECORD_KEY];
-    if (options?.withEventSequence) keys.push(EVENT_SEQUENCE_KEY);
+    if (options?.withEventSequence) keys.push(EVENT_SEQUENCE_KEY, IN_BAND_SEQUENCE_KEY);
     const values = await storage.get<RunTombstone | CleanupRecord | number>(keys);
     return {
       cleanup: values.get(CLEANUP_RECORD_KEY) as CleanupRecord | undefined,
       tombstone: this.tombstoneFrom(values as Map<string, RunTombstone | CleanupRecord>, now),
-      eventSequence: (values.get(EVENT_SEQUENCE_KEY) as number | undefined) ?? 0,
+      counters: countersFrom(
+        values.get(EVENT_SEQUENCE_KEY) as number | undefined,
+        values.get(IN_BAND_SEQUENCE_KEY) as number | undefined,
+      ),
     };
   }
 
@@ -345,13 +367,9 @@ export class WorkflowRunDO extends DurableObject {
         };
       }
 
-      const storedSequence = retention.eventSequence;
-      let eventSequence = storedSequence;
-      const outcome = await applyEvent(storeFrom(txn), {
-        ...request,
-        nextEventId: () => slotToEventId(++eventSequence),
-        now,
-      });
+      const store = storeFrom(txn);
+      const fenced = await applyFencedEvent(store, request, now, retention.counters);
+      const { outcome } = fenced;
       if (!outcome.ok) {
         if (outcome.code === 'START_HOOK_CONFLICT') {
           const refused = await txn.get<StartHookRefusal>(START_HOOK_REFUSAL_KEY);
@@ -363,9 +381,9 @@ export class WorkflowRunDO extends DurableObject {
         return outcome;
       }
 
-      // An idempotent replay appends nothing; leaving the sequence untouched
+      // An idempotent replay appends nothing; leaving the counters untouched
       // keeps its transaction read-only, so it skips the durable commit.
-      if (eventSequence !== storedSequence) await txn.put(EVENT_SEQUENCE_KEY, eventSequence);
+      await persistEventLogCounters(store, retention.counters, fenced.counters);
       // A run created by this version keeps its Queue idempotency claims in
       // its own cell for its whole life.
       if (outcome.runCreated) await txn.put(RUN_QUEUE_CLAIM_SCOPE_KEY, 'run');
@@ -554,13 +572,13 @@ export class WorkflowRunDO extends DurableObject {
     const result = await this.ctx.storage.transaction(async (txn) => {
       const retention = await this.retentionState(txn, this.now(), { withEventSequence: true });
       if (retention.tombstone) return { journaled: false };
-      let eventSequence = retention.eventSequence;
+      let eventSequence = retention.counters.seq;
       const disposal = await applyForcedHookDisposal(storeFrom(txn), request, {
         runId,
         nextEventId: () => slotToEventId(++eventSequence),
         now: new Date(this.now()),
       });
-      if (eventSequence !== retention.eventSequence) {
+      if (eventSequence !== retention.counters.seq) {
         await txn.put(EVENT_SEQUENCE_KEY, eventSequence);
       }
       return disposal;
@@ -649,9 +667,16 @@ export class WorkflowRunDO extends DurableObject {
     limit?: number;
     cursor?: string;
     sortOrder?: 'asc' | 'desc';
-  }): Promise<RunReadOutcome<{ data: Event[]; cursor: string | null; hasMore: boolean }>> {
-    return this.read((txn) =>
-      listByPrefix<Event>(
+  }): Promise<RunReadOutcome<EventListPage>> {
+    return await this.ctx.storage.transaction(async (txn) => {
+      // The snapshot is read in the listing's own transaction, before the
+      // page: a load that follows its cursor to the end covers every position
+      // up to the first page's `seq`.
+      const { tombstone, counters } = await this.retentionState(txn, this.now(), {
+        withEventSequence: true,
+      });
+      if (tombstone) return expiredRead(tombstone);
+      const page = await listByPrefix<Event>(
         storeFrom(txn),
         EVENT_KEY_PREFIX,
         {
@@ -660,8 +685,9 @@ export class WorkflowRunDO extends DurableObject {
           sortOrder: params?.sortOrder ?? 'asc',
         },
         (event) => event.eventId,
-      ),
-    );
+      );
+      return { ok: true, value: withEventLogSnapshot(page, counters) };
+    });
   }
 
   async listHooks(params?: {
@@ -1437,6 +1463,84 @@ export class WorkflowRunDO extends DurableObject {
         lastAttemptAt: new Date(this.now()),
       });
       await txn.setAlarm(this.now() + delay);
+    });
+  }
+
+  /**
+   * Admit one orchestrator delivery of this spec 9 run at a time. Another
+   * delivery of the holder's own message (a redelivery after its invocation
+   * died) or any delivery once the lease lapsed takes the gate. A coalescible
+   * message that finds it held is recorded on the holder, which runs its
+   * handler again before it acknowledges; any other waits.
+   *
+   * Frequency only: the in-band fence keeps an overlap that the lease lets
+   * through correct.
+   */
+  async acquireOrchestratorGate(params: {
+    messageId: string;
+    leaseMs: number;
+    coalescible: boolean;
+  }): Promise<{ status: 'acquired' | 'coalesced' | 'busy' }> {
+    if (
+      !isRecord(params) ||
+      !isNonEmptyString(params.messageId) ||
+      !isPositiveSafeInteger(params.leaseMs) ||
+      typeof params.coalescible !== 'boolean'
+    ) {
+      throw new TypeError('world-celld orchestrator gate request is invalid');
+    }
+    return await this.ctx.storage.transaction(async (txn) => {
+      const now = this.now();
+      const gate = await txn.get<OrchestratorGate>(ORCHESTRATOR_GATE_KEY);
+      if (!gate || gate.expiresAt <= now || gate.messageId === params.messageId) {
+        await txn.put<OrchestratorGate>(ORCHESTRATOR_GATE_KEY, {
+          messageId: params.messageId,
+          expiresAt: now + params.leaseMs,
+          coalesced: 0,
+        });
+        return { status: 'acquired' as const };
+      }
+      if (!params.coalescible) return { status: 'busy' as const };
+      await txn.put<OrchestratorGate>(ORCHESTRATOR_GATE_KEY, {
+        ...gate,
+        coalesced: gate.coalesced + 1,
+      });
+      return { status: 'coalesced' as const };
+    });
+  }
+
+  /**
+   * End the holder's delivery. With `rerun` and wakes coalesced into it, the
+   * gate stays held for one more run of the handler under a renewed lease;
+   * otherwise it is released and `coalesced` says whether wakes were owed.
+   */
+  async releaseOrchestratorGate(params: {
+    messageId: string;
+    rerun: boolean;
+    leaseMs?: number;
+  }): Promise<{ rerun: boolean; coalesced: boolean }> {
+    if (
+      !isRecord(params) ||
+      !isNonEmptyString(params.messageId) ||
+      typeof params.rerun !== 'boolean' ||
+      (params.rerun && !isPositiveSafeInteger(params.leaseMs))
+    ) {
+      throw new TypeError('world-celld orchestrator gate release is invalid');
+    }
+    return await this.ctx.storage.transaction(async (txn) => {
+      const gate = await txn.get<OrchestratorGate>(ORCHESTRATOR_GATE_KEY);
+      // Another delivery took the lapsed gate: it is not this one's to end.
+      if (!gate || gate.messageId !== params.messageId) return { rerun: false, coalesced: false };
+      if (params.rerun && gate.coalesced > 0) {
+        await txn.put<OrchestratorGate>(ORCHESTRATOR_GATE_KEY, {
+          messageId: params.messageId,
+          expiresAt: this.now() + params.leaseMs!,
+          coalesced: 0,
+        });
+        return { rerun: true, coalesced: true };
+      }
+      await txn.delete(ORCHESTRATOR_GATE_KEY);
+      return { rerun: false, coalesced: gate.coalesced > 0 };
     });
   }
 
