@@ -126,6 +126,18 @@ application back below this release: an older worker refuses writes to spec 9
 runs (`RunNotSupportedError`), and an older application cannot drive them.
 Reads still work and nothing is corrupted.
 
+**In-flight runs from Workflow 5.0.x apps.** Do not move a run that an app
+built with Workflow 5.0.x (or the 5.0 betas) started, and that has already
+created a hook, onto an app built with Workflow 5.8. The newer SDK replays the
+hook with a different token, so replay diverges at `hook_created` and the run
+fails with `CORRUPTED_EVENT_LOG`. This is a Workflow SDK change, so it affects
+every World. Keep such runs on the app they were compiled with until they
+finish: give each build its own `CELLD_DEPLOYMENT_ID` and set
+`WORKFLOW_DEPLOYMENT_URLS`, so each run's messages reach the build that started
+it (see [Use it in an application](#use-it-in-an-application)). Runs started by the
+5.1 and 5.2 apps finish on their compiled app this way, and the real-celld
+smoke checks both.
+
 Spec 10 (`experimental_rateLimit()`) is not supported yet: the adapter does
 not reserve rate limit slots, so `WORKFLOW_SPEC_VERSION=10` creates spec 9 runs
 with a one-time warning.

@@ -34,6 +34,7 @@ import {
   DELIVERY_COUNT_HEADER,
   INVOCATION_STARTED_AT_HEADER,
   nativeQueueDelaySeconds,
+  orchestratorGateMode,
   parseQueueSuspension,
   queueClaimName,
   type QueueSuspension,
@@ -59,6 +60,7 @@ import {
 } from './deployment-routing.js';
 
 const MAX_TIMER_DELAY_MS = 0x7fffffff;
+const MAX_CACHED_RUN_DEPLOYMENTS = 4096;
 const MAX_TEST_PUMP_BACKOFF_MS = 60_000;
 
 function delay(milliseconds: number): Promise<void> {
@@ -137,6 +139,12 @@ export interface CelldQueueConfig {
    */
   baseUrl?: string;
   deploymentUrls?: DeploymentUrls;
+  /**
+   * The deployment a stored run is pinned to, or `undefined` when there is no
+   * such run. Routes a run's message that carries no deployment hint (spec 9
+   * wakes carry only the run ID) when `deploymentUrls` is set.
+   */
+  resolveRunDeploymentId?: (runId: string) => Promise<string | undefined>;
   /** Per-job HTTP request timeout (ms) for the test pump. Default/max: 300_000 */
   httpTimeoutMs?: number;
   /** Maximum retry attempts in the test pump before dropping a job. Default: 5 */
@@ -398,6 +406,20 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
     throw new Error('world-celld queue missing WORKFLOW_QUEUE binding');
   }
   const generateMessageId = monotonicFactory();
+  // A run's deployment never changes, so a lookup is cached for its life.
+  const runDeployments = new Map<string, string>();
+  async function storedRunDeploymentId(runId: string): Promise<string | undefined> {
+    const cached = runDeployments.get(runId);
+    if (cached !== undefined) return cached;
+    const resolved = await config.resolveRunDeploymentId?.(runId);
+    if (resolved !== undefined) {
+      if (runDeployments.size >= MAX_CACHED_RUN_DEPLOYMENTS) {
+        runDeployments.delete(runDeployments.keys().next().value!);
+      }
+      runDeployments.set(runId, resolved);
+    }
+    return resolved;
+  }
   const testPump = createTestPump({ ...config, callbackSecret });
 
   return {
@@ -440,10 +462,16 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
       if (targetIds.some((id) => id !== targetIds[0])) {
         throw new Error('world-celld: queue deployment hints disagree');
       }
-      const targetId = targetIds[0] ?? deploymentId;
+      // Without a hint, a run's message goes to the deployment the stored run
+      // is pinned to (the worker routes it the same way on delivery).
       if (deploymentUrls && runId && targetIds.length === 0) {
-        throw new Error('world-celld: queued run has no deployment routing hint');
+        const pinned = await storedRunDeploymentId(runId);
+        if (pinned === undefined) {
+          throw new Error('world-celld: queued run has no deployment routing hint');
+        }
+        targetIds.push(pinned);
       }
+      const targetId = targetIds[0] ?? deploymentId;
       if (!deploymentUrls && opts?.deploymentId && targetId !== deploymentId) {
         throw new Error(`world-celld: no callback URL configured for deployment ${targetId}`);
       }
@@ -499,6 +527,7 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
         idempotencyKey: opts?.idempotencyKey,
         body,
         notBefore,
+        orchestratorGate: orchestratorGateMode(parsedMessage.data, runId),
       };
       const published = await env.WORKFLOW_QUEUE.send(envelope, {
         delaySeconds: nativeQueueDelaySeconds(notBefore, Date.now()),

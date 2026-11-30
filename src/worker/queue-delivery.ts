@@ -1,5 +1,4 @@
 /** Internal delivery contract. No Request/Response objects cross the RPC boundary. */
-import { singleOrchestratorRunIdOf } from '@workflow/world';
 import {
   CALLBACK_SECRET_HEADER,
   DELIVERY_COUNT_HEADER,
@@ -73,27 +72,6 @@ async function readResponseText(response: Response): Promise<string> {
   } finally {
     reader.releaseLock();
   }
-}
-
-/**
- * Whether an orchestrator message may be coalesced into a running delivery
- * of its run: what it was sent for is already in the run's log, so a re-run
- * that reads the log covers it. A start carries the run's input for a
- * `run_created` that may not have committed, a legacy resume carries its
- * payload, `run.wakeUp()` names waits the log does not hold, a recovery asks
- * for a re-send pass, and an invocation expects its own response: each of
- * those waits for the gate instead.
- */
-export function isCoalescibleOrchestratorMessage(payload: unknown): boolean {
-  if (payload === null || typeof payload !== 'object') return false;
-  const message = payload as Record<string, unknown>;
-  return (
-    message.runInput === undefined &&
-    message.hookInput === undefined &&
-    message.completeWaits === undefined &&
-    message.recovery !== true &&
-    message.invoke !== true
-  );
 }
 
 /** Validate at the service boundary; callers cannot bypass auth via RPC. */
@@ -229,25 +207,16 @@ export async function deliverQueueMessage(
         return { kind: 'complete' };
       }
     }
-    let payload: unknown;
-    if (envelope.runId) {
-      try {
-        payload = parse<unknown>(body!);
-      } catch {
-        // The handler answers a malformed body itself (422).
-      }
-    }
-
     // One orchestrator delivery per spec 9 run at a time. A wake that finds
     // the run's orchestrator running is coalesced into it (the holder runs
     // its handler again before acknowledging); a message carrying what the
-    // log does not hold waits for the gate instead.
-    const orchestratorRunId = singleOrchestratorRunIdOf(payload);
-    if (orchestratorRunId !== undefined) {
-      const gate = await runStub(orchestratorRunId).acquireOrchestratorGate({
+    // log does not hold waits for the gate instead. The producer marked
+    // which is which, so the body is not parsed here.
+    if (envelope.orchestratorGate !== undefined && envelope.runId !== undefined) {
+      const gate = await runStub(envelope.runId).acquireOrchestratorGate({
         messageId: envelope.messageId,
         leaseMs: ORCHESTRATOR_GATE_LEASE_MS,
-        coalescible: isCoalescibleOrchestratorMessage(payload),
+        coalescible: envelope.orchestratorGate === 'coalesce',
       });
       if (gate.status === 'coalesced') return await complete();
       if (gate.status === 'busy') {
@@ -256,7 +225,7 @@ export async function deliverQueueMessage(
           held: true,
         });
       }
-      gateRunId = orchestratorRunId;
+      gateRunId = envelope.runId;
     }
 
     const deploymentUrls = parseDeploymentUrls(env.WORKFLOW_DEPLOYMENT_URLS);
@@ -266,7 +235,7 @@ export async function deliverQueueMessage(
       // initial message can precede run_created, so it carries its own pinned ID.
       const stored = await runStub(envelope.runId).getRun();
       if (!stored.ok) throw new Error('world-celld: cannot route an expired run');
-      const parsedBody = payload as { runInput?: { deploymentId?: unknown } };
+      const parsedBody = parse<{ runInput?: { deploymentId?: unknown } }>(body!);
       const initialId = parsedBody.runInput?.deploymentId;
       const pinnedId = stored.value?.deploymentId ?? initialId;
       if (typeof pinnedId !== 'string' || pinnedId.length === 0) {

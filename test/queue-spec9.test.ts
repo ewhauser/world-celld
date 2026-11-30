@@ -7,14 +7,18 @@
 import { SPEC_VERSION_CURRENT, SPEC_VERSION_SINGLE_ORCHESTRATOR } from '@workflow/world';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createQueue } from '../src/queue.js';
-import { MAX_QUEUE_SUSPENSIONS, type NativeQueueEnvelope } from '../src/queue-protocol.js';
+import {
+  isCoalescibleOrchestratorMessage,
+  MAX_QUEUE_SUSPENSIONS,
+  type NativeQueueEnvelope,
+  orchestratorGateMode,
+} from '../src/queue-protocol.js';
 import { startHarness, type Harness } from '../src/testing/http-harness.js';
 import { createMockEnv } from '../src/test-mocks.js';
 import type { WorkflowRunDO } from '../src/worker/durable-objects/WorkflowRunDO.js';
 import queueConsumer, { type QueueConsumerEnv } from '../src/worker/queue-consumer.js';
 import {
   deliverQueueMessage,
-  isCoalescibleOrchestratorMessage,
   MAX_ORCHESTRATOR_RERUNS,
   ORCHESTRATOR_GATE_LEASE_MS,
   type QueueDeliveryEnv,
@@ -83,6 +87,23 @@ describe('run cell orchestrator gate', () => {
   });
 });
 
+describe('orchestratorGateMode (stamped by the producer)', () => {
+  it.each([
+    ['a spec 9 wake', wake, 'coalesce'],
+    ['a spec 9 start', { ...wake, runInput: {} }, 'wait'],
+    ['a spec 9 step message', { ...wake, stepId: 'step_1' }, undefined],
+    ['a spec 8 wake', { runId: RUN_ID, runSpecVersion: SPEC_VERSION_CURRENT }, undefined],
+    ['an unstamped wake', { runId: RUN_ID }, undefined],
+  ])('%s -> %s', (_name, payload, expected) => {
+    expect(orchestratorGateMode(payload, RUN_ID)).toBe(expected);
+  });
+
+  it("gates only on the envelope's own run", () => {
+    expect(orchestratorGateMode(wake, 'wrun_other')).toBeUndefined();
+    expect(orchestratorGateMode(wake, undefined)).toBeUndefined();
+  });
+});
+
 describe('isCoalescibleOrchestratorMessage', () => {
   it.each([
     [{ runId: RUN_ID }, true],
@@ -104,6 +125,7 @@ const envelope: NativeQueueEnvelope = {
   targetBaseUrl: 'https://app.internal/',
   runId: RUN_ID,
   body: stringify(wake),
+  orchestratorGate: 'coalesce',
 };
 
 function deliverySetup() {
@@ -159,6 +181,7 @@ describe('native delivery of a spec 9 run', () => {
     const start = {
       ...envelope,
       body: stringify({ ...wake, runInput: { specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR } }),
+      orchestratorGate: 'wait' as const,
     };
     await expect(deliverQueueMessage(env, 'secret', start, 1, 1)).resolves.toEqual({
       kind: 'suspend',
@@ -260,7 +283,8 @@ describe('native delivery of a spec 9 run', () => {
 
   it('leaves a spec 8 run ungated', async () => {
     const { env, run, callback } = deliverySetup();
-    const spec8 = { ...envelope, body: stringify({ runId: RUN_ID }) };
+    const { orchestratorGate: _gate, ...ungated } = envelope;
+    const spec8 = { ...ungated, body: stringify({ runId: RUN_ID }) };
     await expect(deliverQueueMessage(env, 'secret', spec8, 1, 1)).resolves.toEqual({
       kind: 'complete',
     });

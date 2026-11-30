@@ -3,6 +3,7 @@
  * DevKit. Modeled on vinnymac/worlds packages/world-cloudflare/src/index.ts
  * (Apache-2.0, see NOTICE).
  */
+import { WorkflowRunNotFoundError } from '@workflow/errors';
 import {
   mintedSpecVersion,
   SPEC_VERSION_CURRENT,
@@ -120,6 +121,14 @@ export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
     baseUrl: resolved.baseUrl,
     deploymentUrls: resolved.deploymentUrls,
     callbackSecret: resolved.callbackSecret,
+    resolveRunDeploymentId: async (runId) => {
+      try {
+        return (await storage.runs.get(runId, { resolveData: 'none' })).deploymentId;
+      } catch (error) {
+        if (WorkflowRunNotFoundError.is(error)) return undefined;
+        throw error;
+      }
+    },
   });
 
   const streamer = createStreamer({

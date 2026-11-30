@@ -1,3 +1,4 @@
+import { singleOrchestratorRunIdOf } from '@workflow/world';
 import { isNonNegativeSafeInteger, isRecord } from './validation.js';
 import { MAX_QUEUE_SCHEDULE_TIMESTAMP_MS } from './lifecycle.js';
 
@@ -86,6 +87,13 @@ export interface NativeQueueEnvelope {
    * and key. `run`: an entry in the run's own cell (requires `runId`).
    */
   claimScope?: 'run';
+  /**
+   * Set by the producer on an orchestrator message of a spec 9 run (it has
+   * the payload in hand, so delivery need not parse the body): `coalesce` for
+   * a wake its run's running delivery may absorb, `wait` for one that must
+   * wait its turn. Requires `runId`.
+   */
+  orchestratorGate?: OrchestratorGateMode;
   /** Failed deliveries carried across suspension re-publishes. */
   deliveryFailures?: number;
   suspensionCount?: number;
@@ -98,6 +106,41 @@ export interface NativeQueueEnvelope {
    * `suspensionCount` instead.
    */
   deliveryCount?: number;
+}
+
+export type OrchestratorGateMode = 'coalesce' | 'wait';
+
+/**
+ * Whether an orchestrator message may be coalesced into a running delivery
+ * of its run: what it was sent for is already in the run's log, so a re-run
+ * that reads the log covers it. A start carries the run's input for a
+ * `run_created` that may not have committed, a legacy resume carries its
+ * payload, `run.wakeUp()` names waits the log does not hold, a recovery asks
+ * for a re-send pass, and an invocation expects its own response: each of
+ * those waits for the gate instead.
+ */
+export function isCoalescibleOrchestratorMessage(payload: unknown): boolean {
+  if (payload === null || typeof payload !== 'object') return false;
+  const message = payload as Record<string, unknown>;
+  return (
+    message.runInput === undefined &&
+    message.hookInput === undefined &&
+    message.completeWaits === undefined &&
+    message.recovery !== true &&
+    message.invoke !== true
+  );
+}
+
+/**
+ * How delivery gates a message: `undefined` unless it is an orchestrator
+ * message of a spec 9 run (`singleOrchestratorRunIdOf`) for `runId`.
+ */
+export function orchestratorGateMode(
+  payload: unknown,
+  runId: string | undefined,
+): OrchestratorGateMode | undefined {
+  if (runId === undefined || singleOrchestratorRunIdOf(payload) !== runId) return undefined;
+  return isCoalescibleOrchestratorMessage(payload) ? 'coalesce' : 'wait';
 }
 
 /** Deliveries of `envelope` before the broker message carrying it. */
@@ -192,6 +235,15 @@ export function validateNativeQueueEnvelope(value: unknown): NativeQueueEnvelope
     if (value[field] !== undefined && typeof value[field] !== 'string') {
       throw new TypeError(`world-celld native queue envelope ${field} must be a string`);
     }
+  }
+  if (
+    value.orchestratorGate !== undefined &&
+    ((value.orchestratorGate !== 'coalesce' && value.orchestratorGate !== 'wait') ||
+      value.runId === undefined)
+  ) {
+    throw new TypeError(
+      "world-celld native queue envelope orchestratorGate must be 'coalesce' or 'wait' with a runId",
+    );
   }
   if (value.claimScope !== undefined && (value.claimScope !== 'run' || value.runId === undefined)) {
     throw new TypeError("world-celld native queue envelope claimScope must be 'run' with a runId");
