@@ -108,6 +108,8 @@ export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
     },
     deploymentId: resolved.deploymentId,
     runRetentionMs: resolved.runRetentionMs,
+    maxEventFeeds: resolved.maxEventFeeds,
+    eventFeedWaitMs: resolved.eventFeedWaitMs,
   });
 
   const queue = createQueue({
@@ -206,15 +208,16 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
   };
   let active = false;
   let inBandFence = false;
+  let eventFeed = false;
   try {
-    const capability = await callFleetRoute<{ active?: boolean; inBandFence?: boolean } | null>(
-      transport,
-      '/v1/index/hooks/start-capability',
-      [],
-      { idempotent: true },
-    );
+    const capability = await callFleetRoute<{
+      active?: boolean;
+      inBandFence?: boolean;
+      eventFeed?: boolean;
+    } | null>(transport, '/v1/index/hooks/start-capability', [], { idempotent: true });
     active = capability?.active === true;
     inBandFence = capability?.inBandFence === true;
+    eventFeed = capability?.eventFeed === true;
   } catch (error) {
     const status = (error as { status?: unknown }).status;
     // A rejected secret is a configuration error; every later call would fail too.
@@ -231,6 +234,6 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
   }
   return createCelldWorld({
     ...config,
-    env: createRemoteEnv(transport, active, { inBandFence }),
+    env: createRemoteEnv(transport, active, { inBandFence, eventFeed }),
   });
 }

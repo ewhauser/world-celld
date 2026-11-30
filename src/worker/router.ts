@@ -3,7 +3,8 @@
  *
  * Routes:
  *   GET  /v1/health                              — liveness + spec version (unauthenticated)
- *   POST /v1/rpc/{binding}/{name}/{method}       — DO RPC (bearer auth)
+ *   POST /v1/rpc/{binding}/{name}/{method}       — DO RPC (bearer auth); runs.waitForEvents
+ *                                                  is the run's bounded long-poll event feed
  *   POST /v1/index/{domain}/{method}             — cohesive index operation
  *   GET  /v1/streams/{name}/chunks               — bounded binary long-poll read
  *   POST /v1/streams/{name}/chunks               — bounded binary batch append
@@ -39,6 +40,7 @@ import {
   type StreamReadResult,
   type StreamWriteResult,
 } from '../stream-protocol.js';
+import { validateEventFeedRequest } from '../event-feed-protocol.js';
 import { authenticate } from './auth.js';
 import { cellQueueClaim, runQueueClaim, type QueueClaimHandle } from './queue-claims.js';
 import { INDEX_OPERATIONS, type IndexOperation, validateIndexRequest } from './index-validation.js';
@@ -234,6 +236,7 @@ const BINDINGS: Record<string, { env: keyof WorkerEnv; methods: ReadonlySet<stri
       'getStep',
       'getEvent',
       'listEvents',
+      'waitForEvents',
       'listSteps',
       'listHooks',
       'getCleanupStatus',
@@ -713,7 +716,12 @@ export function createRouter(env: WorkerEnv) {
             // Also the worker's capability probe: its run cells fence
             // spec 9 in-band writes. Workers that predate it omit the field,
             // so clients keep creating spec 8 runs.
-            result = { active: Boolean(env.WORKFLOW_DB), inBandFence: Boolean(env.WORKFLOW_DB) };
+            result = {
+              active: Boolean(env.WORKFLOW_DB),
+              inBandFence: Boolean(env.WORKFLOW_DB),
+              // Run cells serve `waitForEvents`, the live event feed.
+              eventFeed: Boolean(env.WORKFLOW_DB),
+            };
             break;
           case 'hooks.reserve-start':
             result = await index.reserveStartHook(...validated.args);
@@ -919,6 +927,22 @@ export function createRouter(env: WorkerEnv) {
           );
         }
         args = [applyRequest];
+      } catch (error) {
+        return errorResponse(400, 'BadRequest', (error as Error).message);
+      }
+    }
+
+    if (bindingKey === 'runs' && method === 'waitForEvents') {
+      if (args.length !== 1) {
+        return errorResponse(
+          400,
+          'BadRequest',
+          'waitForEvents expects exactly one request argument',
+        );
+      }
+      try {
+        // The caller's abort ends the cell's wait with the request.
+        args = [validateEventFeedRequest(args[0]), request.signal];
       } catch (error) {
         return errorResponse(400, 'BadRequest', (error as Error).message);
       }
