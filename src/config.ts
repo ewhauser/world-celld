@@ -2,6 +2,7 @@ import type { WorkflowRunDONamespace } from './storage.js';
 import type { StreamDONamespace } from './streamer.js';
 import type { CelldQueueProducer } from './queue.js';
 import { MAX_STREAM_LONG_POLL_MS } from './stream-protocol.js';
+import { MAX_EVENT_FEED_WAIT_MS } from './event-feed-protocol.js';
 import type { WorkflowIndex } from './indexes.js';
 import { MAX_FLEET_RPC_TIMEOUT_MS } from './lifecycle.js';
 import { boundedIntegerOption, strictIntegerSetting } from './validation.js';
@@ -10,6 +11,8 @@ import {
   parseDeploymentUrls,
   validateDeploymentUrls,
 } from './deployment-routing.js';
+
+const DEFAULT_MAX_EVENT_FEEDS = 32;
 
 /** Public alias retained for custom in-process environments. */
 export type IndexNamespace = WorkflowIndex;
@@ -76,6 +79,15 @@ export interface CelldWorldConfig {
   streamFlushIntervalMs?: number;
   /** Per-attempt fleet RPC deadline in milliseconds. Default: 30000 */
   rpcTimeoutMs?: number;
+  /**
+   * Most live event feeds (`events.subscribe`) this World holds open at
+   * once, each one long-poll read on a run cell. While its feed is live, a
+   * spec 9 orchestrator with nothing left to run lingers on it
+   * (`WORKFLOW_ORCHESTRATOR_LINGER_MS`), holding its Queue delivery; past the
+   * cap a delivery polls and does not linger. `0` turns the feed off.
+   * Default: process.env.CELLD_MAX_EVENT_FEEDS || 32
+   */
+  maxEventFeeds?: number;
 }
 
 export interface ResolvedCelldConfig {
@@ -90,6 +102,9 @@ export interface ResolvedCelldConfig {
   streamLongPollMs: number;
   streamFlushIntervalMs: number;
   rpcTimeoutMs: number;
+  maxEventFeeds: number;
+  /** Duration of one idle live event feed read, below rpcTimeoutMs. */
+  eventFeedWaitMs: number;
 }
 
 export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
@@ -131,6 +146,21 @@ export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
     throw new Error('world-celld: streamFlushIntervalMs must be a non-negative safe integer');
   }
 
+  const maxEventFeeds =
+    config?.maxEventFeeds !== undefined
+      ? boundedIntegerOption(
+          'world-celld: maxEventFeeds',
+          config.maxEventFeeds,
+          DEFAULT_MAX_EVENT_FEEDS,
+          0,
+        )
+      : strictIntegerSetting(
+          'world-celld: maxEventFeeds',
+          process.env.CELLD_MAX_EVENT_FEEDS,
+          DEFAULT_MAX_EVENT_FEEDS,
+          0,
+        );
+
   return {
     fleetUrl: config?.fleetUrl ?? process.env.CELLD_FLEET_URL,
     secret: config?.secret ?? process.env.CELLD_WORLD_SECRET,
@@ -146,5 +176,7 @@ export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
     streamLongPollMs,
     streamFlushIntervalMs,
     rpcTimeoutMs,
+    maxEventFeeds,
+    eventFeedWaitMs: Math.min(MAX_EVENT_FEED_WAIT_MS, Math.max(1, rpcTimeoutMs - 1_000)),
   };
 }

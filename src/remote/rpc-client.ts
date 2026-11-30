@@ -11,6 +11,13 @@ export interface RpcTransport {
   fetchImpl?: typeof fetch;
 }
 
+export interface FleetCallOptions {
+  /** Retry transport failures (read-only calls only). */
+  idempotent?: boolean;
+  /** Abandons the request with the caller. */
+  signal?: AbortSignal;
+}
+
 /** Statuses that mean "the fleet couldn't take the request" (safe to retry reads). */
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -43,7 +50,7 @@ export async function callDO<T>(
   name: string,
   method: string,
   args: unknown[],
-  opts?: { idempotent?: boolean },
+  opts?: FleetCallOptions,
 ): Promise<T> {
   return await callFleetRoute(
     transport,
@@ -58,7 +65,7 @@ export async function callFleetRoute<T>(
   transport: RpcTransport,
   path: string,
   args: unknown[],
-  opts?: { idempotent?: boolean },
+  opts?: FleetCallOptions,
 ): Promise<T> {
   const doFetch = transport.fetchImpl ?? fetch;
   const url = `${transport.fleetUrl.replace(/\/$/, '')}${path}`;
@@ -79,9 +86,13 @@ export async function callFleetRoute<T>(
           authorization: `Bearer ${transport.secret}`,
         },
         body: rpcStringify(args),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: opts?.signal
+          ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)])
+          : AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
+      // Abandoned by the caller: not a transport failure, and not retried.
+      if (opts?.signal?.aborted) throw opts.signal.reason ?? error;
       lastError = new FleetTransportError(`world-celld: fleet unreachable at ${url}`, error);
       continue;
     }
