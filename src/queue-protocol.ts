@@ -18,6 +18,12 @@ export const QUEUE_RESERVATION_GRACE_MS = 5 * 24 * 60 * 60 * 1000;
 export const QUEUE_PAYLOAD_REGISTRY_PREFIX = 'queue-payload:';
 /** Largest run-bearing body that may travel inline in the broker envelope. */
 export const MAX_INLINE_RUN_BODY_BYTES = 8 * 1024;
+/**
+ * Header the Queue consumer (the worker's `WORKFLOW_CALLBACK_SECRET` var) and
+ * the in-process test pump attach to every flow-route delivery, and that the
+ * app's queue handler checks when it has a callback secret.
+ */
+export const CALLBACK_SECRET_HEADER = 'x-workflow-callback-secret';
 /** Workflow payload fields that carry user data, which run retention must be able to delete. */
 const USER_DATA_FIELDS = ['runInput', 'hookInput', 'stepInput'] as const;
 

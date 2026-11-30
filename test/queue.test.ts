@@ -31,6 +31,15 @@ function vqsRequest(
   });
 }
 
+function deliveryHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    'x-vqs-queue-name': 'workflow:test-queue',
+    'x-vqs-message-id': 'msg_test',
+    'x-vqs-message-attempt': '1',
+    ...extra,
+  };
+}
+
 type QueueMessageHandler = Parameters<ReturnType<typeof createQueue>['createQueueHandler']>[1];
 
 describe('Queue (celld native Queue integration)', () => {
@@ -568,6 +577,147 @@ describe('Queue (celld native Queue integration)', () => {
 
       expect(response.status).toBe(400);
       expect(handler).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('callback secret (x-workflow-callback-secret)', () => {
+    const CALLBACK_SECRET = 'callback-secret-test';
+
+    function securedQueue() {
+      return createQueue({
+        env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+        deploymentId: 'test-deployment',
+        callbackSecret: CALLBACK_SECRET,
+      });
+    }
+
+    it("declares queueAuthMode 'skip' only when the handler enforces a secret", () => {
+      expect(securedQueue().queueAuthMode).toBe('skip');
+      const open = createQueue({
+        env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+        deploymentId: 'test-deployment',
+      });
+      expect(open.queueAuthMode).toBeUndefined();
+      expect('queueAuthMode' in open).toBe(false);
+      const empty = createQueue({
+        env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+        deploymentId: 'test-deployment',
+        callbackSecret: '',
+      });
+      expect(empty.queueAuthMode).toBeUndefined();
+    });
+
+    it('rejects a non-string callbackSecret', () => {
+      expect(() =>
+        createQueue({
+          env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+          deploymentId: 'test-deployment',
+          callbackSecret: 42 as unknown as string,
+        }),
+      ).toThrow(/callbackSecret/);
+    });
+
+    it('accepts a delivery carrying the configured secret', async () => {
+      const handler = vi.fn<QueueMessageHandler>().mockResolvedValue(undefined);
+      const queueHandler = securedQueue().createQueueHandler('workflow:', handler);
+
+      const response = await queueHandler(
+        vqsRequest(
+          WORKFLOW_PAYLOAD,
+          deliveryHeaders({ 'x-workflow-callback-secret': CALLBACK_SECRET }),
+        ),
+      );
+
+      expect(response.status).toBe(204);
+      expect(handler).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ['a wrong secret', { 'x-workflow-callback-secret': 'not-the-secret' }],
+      ['a secret with a matching prefix', { 'x-workflow-callback-secret': `${CALLBACK_SECRET}x` }],
+      ['an empty secret', { 'x-workflow-callback-secret': '' }],
+      ['no secret', {}],
+    ])('refuses a delivery with %s (401, handler not called)', async (_label, extra) => {
+      const handler = vi.fn<QueueMessageHandler>().mockResolvedValue(undefined);
+      const queueHandler = securedQueue().createQueueHandler('workflow:', handler);
+
+      const response = await queueHandler(vqsRequest(WORKFLOW_PAYLOAD, deliveryHeaders(extra)));
+
+      expect(response.status).toBe(401);
+      await expect(response.json()).resolves.toEqual({ error: 'Unauthorized queue delivery' });
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('refuses before validating headers or parsing the body', async () => {
+      const handler = vi.fn<QueueMessageHandler>();
+      const queueHandler = securedQueue().createQueueHandler('workflow:', handler);
+
+      // Malformed body and missing x-vqs headers would be 422/400 if parsed.
+      const response = await queueHandler(
+        new Request('http://localhost', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{not json',
+        }),
+      );
+
+      expect(response.status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('leaves the handler unauthenticated when no secret is configured', async () => {
+      const handler = vi.fn<QueueMessageHandler>().mockResolvedValue(undefined);
+      const queueHandler = createQueue({
+        env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+        deploymentId: 'test-deployment',
+      }).createQueueHandler('workflow:', handler);
+
+      const without = await queueHandler(vqsRequest(WORKFLOW_PAYLOAD, deliveryHeaders()));
+      const withAny = await queueHandler(
+        vqsRequest(WORKFLOW_PAYLOAD, deliveryHeaders({ 'x-workflow-callback-secret': 'anything' })),
+      );
+
+      expect(without.status).toBe(204);
+      expect(withAny.status).toBe(204);
+      expect(handler).toHaveBeenCalledTimes(2);
+    });
+
+    it('the test pump sends the secret, and its deliveries pass the handler', async () => {
+      process.env.VITEST = 'true';
+      const secured = securedQueue();
+      const handler = vi.fn<QueueMessageHandler>().mockResolvedValue(undefined);
+      const queueHandler = secured.createQueueHandler('__wkf_workflow_', handler);
+      const fetchStub = vi.fn<typeof fetch>(async (input, init) =>
+        queueHandler(new Request(input, init)),
+      );
+      vi.stubGlobal('fetch', fetchStub);
+
+      await secured.start();
+      await secured.queue('__wkf_workflow_q', WORKFLOW_PAYLOAD);
+
+      await vi.waitFor(() => expect(handler).toHaveBeenCalledOnce());
+      const headers = new Headers(fetchStub.mock.calls[0][1]?.headers);
+      expect(headers.get('x-workflow-callback-secret')).toBe(CALLBACK_SECRET);
+      await expect(fetchStub.mock.results[0].value).resolves.toHaveProperty('status', 204);
+    });
+
+    it('the test pump sends no secret header when none is configured', async () => {
+      process.env.VITEST = 'true';
+      const open = createQueue({
+        env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+        deploymentId: 'test-deployment',
+      });
+      const fetchStub = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response(null, { status: 204 }));
+      vi.stubGlobal('fetch', fetchStub);
+
+      await open.start();
+      await open.queue('__wkf_workflow_q', WORKFLOW_PAYLOAD);
+
+      await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledOnce());
+      const headers = new Headers(fetchStub.mock.calls[0][1]?.headers);
+      expect(headers.has('x-workflow-callback-secret')).toBe(false);
     });
   });
 

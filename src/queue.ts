@@ -28,7 +28,9 @@ import {
 import { parse, stringify } from './vendor/shared/index.js';
 import { monotonicFactory } from 'ulid';
 import { debug } from './util.js';
+import { timingSafeEqual } from './timing-safe.js';
 import {
+  CALLBACK_SECRET_HEADER,
   DELIVERY_COUNT_HEADER,
   INVOCATION_STARTED_AT_HEADER,
   nativeQueueDelaySeconds,
@@ -141,6 +143,15 @@ export interface CelldQueueConfig {
   maxAttempts?: number;
   /** Base backoff delay (ms) for test pump retries. Default: 1000; maximum: 60_000 */
   backoffDelayMs?: number;
+  /**
+   * Shared secret the fleet sends as `x-workflow-callback-secret` (the
+   * worker's WORKFLOW_CALLBACK_SECRET var). When set, `createQueueHandler`
+   * refuses deliveries that do not carry it with a 401, the test pump sends
+   * it, and the queue declares `queueAuthMode: 'skip'` because the handler
+   * authenticates deliveries itself. Unset leaves the flow route
+   * unauthenticated and `queueAuthMode` undeclared. An empty string is unset.
+   */
+  callbackSecret?: string;
 }
 
 interface PumpEnvelope {
@@ -253,15 +264,19 @@ function createTestPump(config: CelldQueueConfig) {
 
   async function dispatch(envelope: PumpEnvelope, pathname: Pathname): Promise<void> {
     const url = `${envelope.targetBaseUrl}/.well-known/workflow/v1/${pathname}`;
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      'x-vqs-queue-name': envelope.queueName,
+      'x-vqs-message-id': envelope.messageId,
+      'x-vqs-message-attempt': String(envelope.attempt),
+      [DELIVERY_COUNT_HEADER]: String(envelope.deliveryCount),
+    };
+    if (config.callbackSecret) {
+      headers[CALLBACK_SECRET_HEADER] = config.callbackSecret;
+    }
     const response = await fetch(url, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-vqs-queue-name': envelope.queueName,
-        'x-vqs-message-id': envelope.messageId,
-        'x-vqs-message-attempt': String(envelope.attempt),
-        [DELIVERY_COUNT_HEADER]: String(envelope.deliveryCount),
-      },
+      headers,
       body: stringify(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
     });
@@ -373,15 +388,27 @@ function createTestPump(config: CelldQueueConfig) {
 
 export function createQueue(config: CelldQueueConfig): Queue & { start(): Promise<void> } {
   const { env, deploymentId } = config;
+  if (config.callbackSecret !== undefined && typeof config.callbackSecret !== 'string') {
+    throw new TypeError('world-celld queue callbackSecret must be a string');
+  }
+  const callbackSecret = config.callbackSecret || undefined;
   const deploymentUrls =
     config.deploymentUrls === undefined ? undefined : validateDeploymentUrls(config.deploymentUrls);
   if (!env?.WORKFLOW_QUEUE) {
     throw new Error('world-celld queue missing WORKFLOW_QUEUE binding');
   }
   const generateMessageId = monotonicFactory();
-  const testPump = createTestPump(config);
+  const testPump = createTestPump({ ...config, callbackSecret });
 
   return {
+    // The runtime's own check ('loopback') needs a key shared through a local
+    // data directory, which the fleet's Queue consumer does not have. With a
+    // callback secret the handler below authenticates every delivery itself,
+    // so the runtime is told to skip its check. Without one nothing
+    // authenticates the route, so no mode is declared and the runtime keeps
+    // warning about it.
+    ...(callbackSecret ? { queueAuthMode: 'skip' as const } : {}),
+
     async queue(queueName, message, opts) {
       parseQueueName(queueName);
       const parsedMessage = QueuePayloadSchema.safeParse(message);
@@ -488,6 +515,17 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
       // - 404/409/410/422         -> permanent, drop without retrying
       // - other non-2xx           -> retry with capped backoff
       return async (req: Request) => {
+        // Authenticate before looking at anything else the sender controls:
+        // a refused request is never parsed and never reaches the handler.
+        // 401 is not a permanent status, so a sender holding a stale secret
+        // keeps retrying rather than dropping the message.
+        if (callbackSecret) {
+          const presented = req.headers.get(CALLBACK_SECRET_HEADER);
+          if (!presented || !(await timingSafeEqual(presented, callbackSecret))) {
+            await req.body?.cancel().catch(() => undefined);
+            return Response.json({ error: 'Unauthorized queue delivery' }, { status: 401 });
+          }
+        }
         if (req.method !== 'POST') {
           return Response.json({ error: 'Expected POST' }, { status: 405 });
         }

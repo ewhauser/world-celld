@@ -43,6 +43,16 @@ export interface CelldWorldConfig {
    */
   secret?: string;
   /**
+   * Shared secret the fleet's Queue consumer sends with every flow-route
+   * delivery as `x-workflow-callback-secret` (the worker's
+   * WORKFLOW_CALLBACK_SECRET var). When set, the flow route refuses
+   * deliveries without it (401) and the World declares
+   * `queueAuthMode: 'skip'`. When unset, the route is unauthenticated and no
+   * `queueAuthMode` is declared. An empty string counts as unset.
+   * Default: process.env.CELLD_CALLBACK_SECRET
+   */
+  callbackSecret?: string;
+  /**
    * Pre-built namespaces (used by tests and the in-process harness). When
    * provided, fleetUrl/secret are not used.
    */
@@ -83,6 +93,7 @@ export interface CelldWorldConfig {
 export interface ResolvedCelldConfig {
   fleetUrl?: string;
   secret?: string;
+  callbackSecret?: string;
   env?: CelldWorldEnv;
   deploymentId: string;
   baseUrl?: string;
@@ -153,6 +164,7 @@ export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
   return {
     fleetUrl: config?.fleetUrl ?? process.env.CELLD_FLEET_URL,
     secret: config?.secret ?? process.env.CELLD_WORLD_SECRET,
+    callbackSecret: (config?.callbackSecret ?? process.env.CELLD_CALLBACK_SECRET) || undefined,
     env: config?.env,
     deploymentId: config?.deploymentId ?? process.env.CELLD_DEPLOYMENT_ID ?? 'celld-default',
     baseUrl: config?.baseUrl,

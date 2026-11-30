@@ -1,6 +1,7 @@
 /** Internal delivery contract. No Request/Response objects cross the RPC boundary. */
 import { singleOrchestratorRunIdOf } from '@workflow/world';
 import {
+  CALLBACK_SECRET_HEADER,
   DELIVERY_COUNT_HEADER,
   INVOCATION_STARTED_AT_HEADER,
   parseQueueSuspension,
@@ -289,7 +290,7 @@ export async function deliverQueueMessage(
       };
       if (count !== undefined) headers[DELIVERY_COUNT_HEADER] = String(count);
       if (env.WORKFLOW_CALLBACK_SECRET) {
-        headers['x-workflow-callback-secret'] = env.WORKFLOW_CALLBACK_SECRET;
+        headers[CALLBACK_SECRET_HEADER] = env.WORKFLOW_CALLBACK_SECRET;
       }
       const callback = await fetch(
         `${targetBaseUrl.replace(/\/$/, '')}/.well-known/workflow/v1/flow`,

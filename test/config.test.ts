@@ -12,6 +12,7 @@ describe('runtime configuration validation', () => {
     delete process.env.CELLD_RUN_RETENTION_MS;
     delete process.env.CELLD_FLEET_URL;
     delete process.env.CELLD_WORLD_SECRET;
+    delete process.env.CELLD_CALLBACK_SECRET;
     delete process.env.WORKFLOW_DEPLOYMENT_URLS;
     delete (globalThis as { CELLD_ENV?: CelldWorldEnv }).CELLD_ENV;
   });
@@ -114,6 +115,21 @@ describe('runtime configuration validation', () => {
     expect(() => createCelldWorld({ env: partial })).toThrow(
       /missing required binding WORKFLOW_DB/,
     );
+  });
+
+  it('reads the callback secret from config or CELLD_CALLBACK_SECRET; empty is unset', () => {
+    expect(resolveConfig().callbackSecret).toBeUndefined();
+    vi.stubEnv('CELLD_CALLBACK_SECRET', 'from-env');
+    expect(resolveConfig().callbackSecret).toBe('from-env');
+    expect(resolveConfig({ callbackSecret: 'from-config' }).callbackSecret).toBe('from-config');
+    vi.stubEnv('CELLD_CALLBACK_SECRET', '');
+    expect(resolveConfig().callbackSecret).toBeUndefined();
+  });
+
+  it("declares queueAuthMode 'skip' on the World only with a callback secret", () => {
+    const env = createMockEnv();
+    expect(createCelldWorld({ env }).queueAuthMode).toBeUndefined();
+    expect(createCelldWorld({ env, callbackSecret: 'secret' }).queueAuthMode).toBe('skip');
   });
 
   it('requires a secret whenever fleetUrl is configured', () => {

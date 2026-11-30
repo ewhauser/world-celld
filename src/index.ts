@@ -119,6 +119,7 @@ export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
     deploymentId: resolved.deploymentId,
     baseUrl: resolved.baseUrl,
     deploymentUrls: resolved.deploymentUrls,
+    callbackSecret: resolved.callbackSecret,
   });
 
   const streamer = createStreamer({

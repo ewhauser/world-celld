@@ -43,6 +43,11 @@ export interface HarnessOptions {
   extraClasses?: Record<string, CellClass>;
   /** env passed to cell constructors (celld `vars`). */
   cellEnv?: Record<string, unknown>;
+  /**
+   * The worker's WORKFLOW_CALLBACK_SECRET var: sent with every Queue
+   * delivery as `x-workflow-callback-secret`.
+   */
+  callbackSecret?: string;
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -102,6 +107,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     WORKFLOW_QUEUE: nativeQueue,
     WORKFLOW_QUEUE_PAYLOADS: createQueuePayloadStore(queuePayloadBucket),
     WORLD_SECRET: options.secret,
+    WORKFLOW_CALLBACK_SECRET: options.callbackSecret,
   };
 
   const router = createRouter(env);

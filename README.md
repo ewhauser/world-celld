@@ -175,6 +175,7 @@ Workflow DevKit can load the package from environment variables:
 WORKFLOW_TARGET_WORLD=@ewhauser/world-celld
 CELLD_FLEET_URL=http://fleet.internal:8080
 CELLD_WORLD_SECRET=replace-with-a-secret
+CELLD_CALLBACK_SECRET=replace-with-another-secret
 WORKFLOW_BASE_URL=https://workflow.example.com
 ```
 
@@ -194,6 +195,50 @@ const world = createCelldWorld({
 
 `WORKFLOW_BASE_URL` (or `baseUrl`) is where the native Queue bridge delivers flow
 requests. It must be reachable from every celld node.
+
+### Authenticate flow-route deliveries
+
+The Queue consumer delivers every message to the app's
+`POST /.well-known/workflow/v1/flow` route. A request that reaches that route
+can start runs, fail a running one, or re-trigger its steps, so set a callback
+secret in production:
+
+- On the worker, `vars.WORKFLOW_CALLBACK_SECRET` makes the consumer send it with
+  every delivery as `x-workflow-callback-secret`.
+- On the app, `CELLD_CALLBACK_SECRET` (or `createCelldWorld({ callbackSecret })`)
+  makes the flow route refuse, with a 401, any delivery whose header does not
+  match. The check uses a constant-time compare and runs before the request
+  body is read, so a refused request never reaches the Workflow runtime or
+  touches a run. The World then declares `queueAuthMode: 'skip'`, which tells
+  the runtime that the World authenticates its own deliveries.
+
+The runtime's own `'loopback'` mode does not fit this World: it checks a key
+that the app's processes share through a local data directory, and the fleet's
+Queue consumer has no access to that directory.
+
+When no callback secret is configured, the flow route stays unauthenticated and
+the World declares no `queueAuthMode`. The runtime then logs at startup that the
+World "declares no queueAuthMode". That warning is accurate: protect the route
+at the network edge, or set the secret. The World does not refuse to start
+without a secret, because that would break every existing deployment, local
+`pnpm fleet:local` setups, and tests on upgrade. Workflow SDK v6 requires a
+declared mode, so expect a future major release of this package to require the
+secret.
+
+Roll the secret out in this order, so no delivery is refused along the way:
+
+1. Set `vars.WORKFLOW_CALLBACK_SECRET` on the primary worker and redeploy it.
+   An app that does not check the header ignores it.
+2. Set `CELLD_CALLBACK_SECRET` to the same value on every app the fleet
+   delivers to, including each build in `WORKFLOW_DEPLOYMENT_URLS`, and
+   restart them.
+
+To rotate the secret, repeat both steps. Deliveries made between the two steps
+are refused with a 401, which is not a permanent status, so the consumer
+retries them with backoff and they go through once both sides match. A message
+that is still refused after the consumer's `max_retries` (100 in the shipped
+`celld-queue-worker` config) moves to the dead-letter queue, so keep that window
+short.
 
 For overlapping Workflow builds, give each build a distinct `CELLD_DEPLOYMENT_ID`
 and keep its compiled workflow endpoints available while any of its runs remain
@@ -350,6 +395,7 @@ variable is shown below.
 | ----------------------- | -------------------------- | ------------------------ |
 | `fleetUrl`              | `CELLD_FLEET_URL`          | required                 |
 | `secret`                | `CELLD_WORLD_SECRET`       | required with `fleetUrl` |
+| `callbackSecret`        | `CELLD_CALLBACK_SECRET`    | unset (route open)       |
 | `baseUrl`               | `WORKFLOW_BASE_URL`        | `http://localhost:$PORT` |
 | `deploymentId`          | `CELLD_DEPLOYMENT_ID`      | `celld-default`          |
 | `deploymentUrls`        | `WORKFLOW_DEPLOYMENT_URLS` | unset                    |
@@ -361,13 +407,13 @@ variable is shown below.
 
 The deployed worker also accepts these celld variables:
 
-| Variable                        | Default | Purpose                                              |
-| ------------------------------- | ------- | ---------------------------------------------------- |
-| `WORLD_SECRET`                  | none    | Required bearer secret for RPC routes                |
-| `WORKFLOW_CALLBACK_SECRET`      | none    | Sent with deliveries as `x-workflow-callback-secret` |
-| `WORKFLOW_DEPLOYMENT_URLS`      | unset   | JSON map of pinned deployment IDs to callback URLs   |
-| `WORKFLOW_RETENTION_MS`         | `0`     | Maximum run age from creation; includes active runs  |
-| `WORKFLOW_RETENTION_BATCH_SIZE` | `128`   | Runs admitted by each cron sweep (maximum `1000`)    |
+| Variable                        | Default | Purpose                                                                                          |
+| ------------------------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `WORLD_SECRET`                  | none    | Required bearer secret for RPC routes                                                            |
+| `WORKFLOW_CALLBACK_SECRET`      | none    | Sent with deliveries as `x-workflow-callback-secret`; apps check it with `CELLD_CALLBACK_SECRET` |
+| `WORKFLOW_DEPLOYMENT_URLS`      | unset   | JSON map of pinned deployment IDs to callback URLs                                               |
+| `WORKFLOW_RETENTION_MS`         | `0`     | Maximum run age from creation; includes active runs                                              |
+| `WORKFLOW_RETENTION_BATCH_SIZE` | `128`   | Runs admitted by each cron sweep (maximum `1000`)                                                |
 
 Queue deadlines use fixed-width 13-digit epoch-millisecond keys. A requested
 `delaySeconds` or handler redelivery timeout is accepted only when its deadline
