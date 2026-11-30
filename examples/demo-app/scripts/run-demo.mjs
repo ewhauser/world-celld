@@ -2,8 +2,15 @@
  * End-to-end demo driver:
  *  1. starts the in-process celld-world fleet (or uses CELLD_FLEET_URL if set)
  *  2. starts the built app (.output/server/index.mjs) pointed at it
- *  3. starts an order workflow, tails its stream, approves the hook, and
+ *  3. checks that the flow route refuses a delivery without the callback
+ *     secret
+ *  4. starts an order workflow, tails its stream, approves the hook, and
  *     prints the outcome
+ *
+ * The in-process fleet and the app share CELLD_CALLBACK_SECRET (default
+ * 'demo-callback-secret'). Against a real fleet, set CELLD_CALLBACK_SECRET to
+ * the worker's WORKFLOW_CALLBACK_SECRET var, or leave it unset if the worker
+ * has none.
  *
  * Build first: pnpm build
  */
@@ -14,10 +21,12 @@ const SECRET = process.env.CELLD_WORLD_SECRET ?? 'demo-secret';
 const APP_PORT = Number(process.env.DEMO_APP_PORT ?? 3123);
 
 let fleetUrl = process.env.CELLD_FLEET_URL;
+let callbackSecret = process.env.CELLD_CALLBACK_SECRET;
 let fleet = null;
 if (!fleetUrl) {
+  callbackSecret ??= 'demo-callback-secret';
   const { startDevFleet } = await import('@ewhauser/world-celld/testing');
-  fleet = await startDevFleet({ secret: SECRET });
+  fleet = await startDevFleet({ secret: SECRET, callbackSecret });
   fleetUrl = fleet.url;
   console.log(`[demo] in-process fleet at ${fleetUrl}`);
 } else {
@@ -30,6 +39,7 @@ const app = spawn('node', ['.output/server/index.mjs'], {
     WORKFLOW_TARGET_WORLD: '@ewhauser/world-celld',
     CELLD_FLEET_URL: fleetUrl,
     CELLD_WORLD_SECRET: SECRET,
+    ...(callbackSecret ? { CELLD_CALLBACK_SECRET: callbackSecret } : {}),
     WORKFLOW_BASE_URL: `http://127.0.0.1:${APP_PORT}`,
     PORT: String(APP_PORT),
     NODE_ENV: 'production',
@@ -49,6 +59,29 @@ for (let i = 0; ; i++) {
   await delay(100);
 }
 console.log(`[demo] app ready at ${base}`);
+
+if (callbackSecret) {
+  // A delivery that does not carry the callback secret must be refused
+  // before the runtime looks at it.
+  const forged = await fetch(`${base}/.well-known/workflow/v1/flow`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-vqs-queue-name': '__wkf_workflow_forged',
+      'x-vqs-message-id': 'msg_forged',
+      'x-vqs-message-attempt': '1',
+    },
+    body: JSON.stringify({ runId: 'wrun_forged' }),
+  });
+  if (forged.status !== 401) {
+    throw new Error(
+      `flow route accepted a delivery without the callback secret (${forged.status})`,
+    );
+  }
+  console.log('[demo] flow route refused a delivery without the callback secret (401)');
+} else {
+  console.log('[demo] no CELLD_CALLBACK_SECRET: the flow route is not authenticated');
+}
 
 const { runId } = await fetch(`${base}/orders/order-1042`, { method: 'POST' }).then((r) =>
   r.json(),
