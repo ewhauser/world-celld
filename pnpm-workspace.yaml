@@ -30,6 +30,28 @@ minimumReleaseAge: 10080
 minimumReleaseAgeIgnoreMissingTime: false
 minimumReleaseAgeExclude:
   - '@ewhauser/*'
+  # The 2026-11-24 Workflow release (World 5.4.0 / core 5.8.0), taken before
+  # it ages past the window so the adapter can target the spec 10 engine.
+  # Exact versions only; these lines can go once they are older than 7 days
+  # (2026-12-01).
+  - '@workflow/astro@5.0.15'
+  - '@workflow/builders@5.1.6'
+  - '@workflow/cli@5.3.3'
+  - '@workflow/core@5.8.0'
+  - '@workflow/errors@5.2.0'
+  - '@workflow/nest@5.1.13'
+  - '@workflow/next@5.1.6'
+  - '@workflow/nitro@5.0.15'
+  - '@workflow/nuxt@5.0.15'
+  - '@workflow/rollup@5.0.15'
+  - '@workflow/sveltekit@5.0.15'
+  - '@workflow/vite@5.0.15'
+  - '@workflow/web@5.3.3'
+  - '@workflow/world-local@5.6.0'
+  - '@workflow/world-testing@5.1.6'
+  - '@workflow/world-vercel@5.8.0'
+  - '@workflow/world@5.4.0'
+  - 'workflow@5.8.0'
   # Security fix for GHSA-ch52-4w7c-c8xp; no older patched release exists.
   - 'http-cache-semantics@4.3.0'
   # Exact bootstrap exceptions: these direct requirements had no release old

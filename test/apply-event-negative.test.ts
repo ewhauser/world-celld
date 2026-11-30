@@ -11,7 +11,12 @@ import {
   WorkflowRunNotFoundError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { slotToEventId, SPEC_VERSION_CURRENT } from '@workflow/world';
+import {
+  slotToEventId,
+  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_RATE_LIMITS,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+} from '@workflow/world';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ApplyEventOutcome } from '../src/apply-event.js';
 import { rpcParse, rpcStringify } from '../src/codec.js';
@@ -459,14 +464,14 @@ describe('negative apply-event contract', () => {
     const unsupported = await captureError(
       eventStorage.events.create(unsupportedRunId, {
         eventType: 'run_started',
-        specVersion: SPEC_VERSION_CURRENT + 1,
+        specVersion: SPEC_VERSION_RATE_LIMITS,
       }),
     );
     expect(RunNotSupportedError.is(unsupported)).toBe(true);
     expect(unsupported).toMatchObject({
       code: 'RUN_NOT_SUPPORTED',
-      runSpecVersion: SPEC_VERSION_CURRENT + 1,
-      worldSpecVersion: SPEC_VERSION_CURRENT,
+      runSpecVersion: SPEC_VERSION_RATE_LIMITS,
+      worldSpecVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
     });
 
     const retryRunId = 'wrun_negative_too_early';

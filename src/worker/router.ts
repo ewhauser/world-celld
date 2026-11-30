@@ -74,6 +74,16 @@ interface NativeQueueBindingLike {
 
 export interface QueueRunStub {
   getQueueAdmission(): Promise<{ ok: true } | { ok: false; message: string }>;
+  acquireOrchestratorGate(params: {
+    messageId: string;
+    leaseMs: number;
+    coalescible: boolean;
+  }): Promise<{ status: 'acquired' | 'coalesced' | 'busy' }>;
+  releaseOrchestratorGate(params: {
+    messageId: string;
+    rerun: boolean;
+    leaseMs?: number;
+  }): Promise<{ rerun: boolean; coalesced: boolean }>;
   getRun(): Promise<
     | { ok: true; value: { deploymentId: string } | null }
     | { ok: false; code: 'RUN_EXPIRED'; message: string }
@@ -700,7 +710,10 @@ export function createRouter(env: WorkerEnv) {
             result = await index.expireRun(...validated.args);
             break;
           case 'hooks.start-capability':
-            result = { active: Boolean(env.WORKFLOW_DB) };
+            // Also the worker's capability probe: its run cells fence
+            // spec 9 in-band writes. Workers that predate it omit the field,
+            // so clients keep creating spec 8 runs.
+            result = { active: Boolean(env.WORKFLOW_DB), inBandFence: Boolean(env.WORKFLOW_DB) };
             break;
           case 'hooks.reserve-start':
             result = await index.reserveStartHook(...validated.args);

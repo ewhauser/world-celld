@@ -56,7 +56,12 @@ export default {
 
 /** Only the companion consumer binds this internal delivery entrypoint. */
 export class QueueDeliveryRpc extends WorkerEntrypoint<CelldWorkerEnv> {
-  deliver(secret: unknown, envelope: unknown, attempt: unknown): Promise<QueueDeliveryResult> {
+  deliver(
+    secret: unknown,
+    envelope: unknown,
+    attempt: unknown,
+    deliveryCount?: unknown,
+  ): Promise<QueueDeliveryResult> {
     return deliverQueueMessage(
       {
         ...this.env,
@@ -67,6 +72,7 @@ export class QueueDeliveryRpc extends WorkerEntrypoint<CelldWorkerEnv> {
       secret,
       envelope,
       attempt,
+      deliveryCount,
     );
   }
 }

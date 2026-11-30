@@ -1,3 +1,4 @@
+import { singleOrchestratorRunIdOf } from '@workflow/world';
 import { isNonNegativeSafeInteger, isRecord } from './validation.js';
 import { MAX_QUEUE_SCHEDULE_TIMESTAMP_MS } from './lifecycle.js';
 
@@ -7,6 +8,11 @@ export { QUEUE_CLAIM_STALE_MS } from './lifecycle.js';
 export const NATIVE_QUEUE_MAX_DELAY_SECONDS = 86_400;
 export const NATIVE_QUEUE_MAX_MESSAGE_BYTES = 128_000;
 export const MAX_QUEUE_SUSPENSIONS = 256;
+/**
+ * Spec 9 handoffs and holds behind a run's orchestrator per message. Neither
+ * is an attempt, so they get their own, much larger budget (world-local's).
+ */
+export const MAX_QUEUE_HANDOFFS = 10_000;
 /** Unconfirmed producer reservations must become recoverable after an interrupted send. */
 export const QUEUE_PUBLICATION_LEASE_MS = 5 * 60 * 1000;
 export const QUEUE_RESERVATION_GRACE_MS = 5 * 24 * 60 * 60 * 1000;
@@ -81,9 +87,100 @@ export interface NativeQueueEnvelope {
    * and key. `run`: an entry in the run's own cell (requires `runId`).
    */
   claimScope?: 'run';
+  /**
+   * Set by the producer on an orchestrator message of a spec 9 run (it has
+   * the payload in hand, so delivery need not parse the body): `coalesce` for
+   * a wake its run's running delivery may absorb, `wait` for one that must
+   * wait its turn. Requires `runId`.
+   */
+  orchestratorGate?: OrchestratorGateMode;
   /** Failed deliveries carried across suspension re-publishes. */
   deliveryFailures?: number;
   suspensionCount?: number;
+  /** Spec 9 handoffs and holds before delivery, counted apart from suspensions. */
+  handoffCount?: number;
+  /**
+   * Handler deliveries of this message before this broker message: its
+   * `meta.deliveryCount` is this plus the broker's attempts. Absent on
+   * envelopes from before it, which count `deliveryFailures` plus
+   * `suspensionCount` instead.
+   */
+  deliveryCount?: number;
+}
+
+export type OrchestratorGateMode = 'coalesce' | 'wait';
+
+/**
+ * Whether an orchestrator message may be coalesced into a running delivery
+ * of its run: what it was sent for is already in the run's log, so a re-run
+ * that reads the log covers it. A start carries the run's input for a
+ * `run_created` that may not have committed, a legacy resume carries its
+ * payload, `run.wakeUp()` names waits the log does not hold, a recovery asks
+ * for a re-send pass, and an invocation expects its own response: each of
+ * those waits for the gate instead.
+ */
+export function isCoalescibleOrchestratorMessage(payload: unknown): boolean {
+  if (payload === null || typeof payload !== 'object') return false;
+  const message = payload as Record<string, unknown>;
+  return (
+    message.runInput === undefined &&
+    message.hookInput === undefined &&
+    message.completeWaits === undefined &&
+    message.recovery !== true &&
+    message.invoke !== true
+  );
+}
+
+/**
+ * How delivery gates a message: `undefined` unless it is an orchestrator
+ * message of a spec 9 run (`singleOrchestratorRunIdOf`) for `runId`.
+ */
+export function orchestratorGateMode(
+  payload: unknown,
+  runId: string | undefined,
+): OrchestratorGateMode | undefined {
+  if (runId === undefined || singleOrchestratorRunIdOf(payload) !== runId) return undefined;
+  return isCoalescibleOrchestratorMessage(payload) ? 'coalesce' : 'wait';
+}
+
+/** Deliveries of `envelope` before the broker message carrying it. */
+export function priorDeliveries(envelope: NativeQueueEnvelope): number {
+  return (
+    envelope.deliveryCount ?? (envelope.deliveryFailures ?? 0) + (envelope.suspensionCount ?? 0)
+  );
+}
+
+/** Every delivery of a message, handoffs and redeliveries included (1 on the first). */
+export const DELIVERY_COUNT_HEADER = 'x-vqs-delivery-count';
+/** When the invocation running this delivery began (epoch ms), shared by its re-runs. */
+export const INVOCATION_STARTED_AT_HEADER = 'x-vqs-invocation-started-at';
+
+/**
+ * A handler's `{ timeoutSeconds }` result as the 503 body reports it.
+ * `singleOrchestrator` marks a message of a spec 9 run, whose result is
+ * read differently (see {@link redeliveredEnvelope}).
+ */
+export interface QueueSuspension {
+  timeoutSeconds: number;
+  singleOrchestrator?: true;
+}
+
+export function parseQueueSuspension(value: unknown): QueueSuspension | null {
+  if (value === null || typeof value !== 'object') return null;
+  const { timeoutSeconds, singleOrchestrator } = value as Record<string, unknown>;
+  if (typeof timeoutSeconds !== 'number') return null;
+  return singleOrchestrator === true ? { timeoutSeconds, singleOrchestrator } : { timeoutSeconds };
+}
+
+/**
+ * Whether the redelivery a suspension asks for counts toward `attempt`, the
+ * runtime's delivery cap. On a spec 9 run `{ timeoutSeconds: 0 }` is a
+ * handoff, which never counts, and any other delay does (a fence refusal's
+ * redelivery must reach the cap). Earlier runs keep this World's original
+ * rule: a suspension is not a failed attempt.
+ */
+export function suspensionCountsAsAttempt(suspension: QueueSuspension): boolean {
+  return suspension.singleOrchestrator === true && suspension.timeoutSeconds > 0;
 }
 
 /**
@@ -139,6 +236,15 @@ export function validateNativeQueueEnvelope(value: unknown): NativeQueueEnvelope
       throw new TypeError(`world-celld native queue envelope ${field} must be a string`);
     }
   }
+  if (
+    value.orchestratorGate !== undefined &&
+    ((value.orchestratorGate !== 'coalesce' && value.orchestratorGate !== 'wait') ||
+      value.runId === undefined)
+  ) {
+    throw new TypeError(
+      "world-celld native queue envelope orchestratorGate must be 'coalesce' or 'wait' with a runId",
+    );
+  }
   if (value.claimScope !== undefined && (value.claimScope !== 'run' || value.runId === undefined)) {
     throw new TypeError("world-celld native queue envelope claimScope must be 'run' with a runId");
   }
@@ -147,7 +253,13 @@ export function validateNativeQueueEnvelope(value: unknown): NativeQueueEnvelope
       'world-celld native queue envelope must contain exactly one payload source',
     );
   }
-  for (const field of ['notBefore', 'deliveryFailures', 'suspensionCount'] as const) {
+  for (const field of [
+    'notBefore',
+    'deliveryFailures',
+    'suspensionCount',
+    'handoffCount',
+    'deliveryCount',
+  ] as const) {
     if (value[field] !== undefined && !isNonNegativeSafeInteger(value[field])) {
       throw new TypeError(
         `world-celld native queue envelope ${field} must be a non-negative safe integer`,

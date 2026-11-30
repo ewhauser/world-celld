@@ -46,7 +46,7 @@ describe('celld native Queue RPC consumer', () => {
     const message = nativeMessage();
     const env = consumerEnv();
     await queueConsumer.queue({ messages: [message] }, env);
-    expect(env.WORLD_SERVICE.deliver).toHaveBeenCalledWith('queue-secret', envelope, 1);
+    expect(env.WORLD_SERVICE.deliver).toHaveBeenCalledWith('queue-secret', envelope, 1, 1);
     expect(message.ack).toHaveBeenCalledOnce();
     expect(message.retry).not.toHaveBeenCalled();
   });
@@ -108,7 +108,8 @@ describe('celld native Queue RPC consumer', () => {
     expect(message.retry).toHaveBeenCalledWith({ delaySeconds: 2 });
   });
 
-  it.each([-1, 0, NaN, 1.5])('retries an invalid suspension delay %s', async (timeoutSeconds) => {
+  // `0` is valid: a spec 9 handoff, or "continue at once" on an earlier run.
+  it.each([-1, NaN, 1.5])('retries an invalid suspension delay %s', async (timeoutSeconds) => {
     const message = nativeMessage();
     const env = consumerEnv({ kind: 'suspend', timeoutSeconds });
     await queueConsumer.queue({ messages: [message] }, env);

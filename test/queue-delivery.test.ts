@@ -152,6 +152,7 @@ describe('internal Queue delivery', () => {
     expect(await deliverQueueMessage(env, 'secret', envelope, 1)).toEqual({
       kind: 'suspend',
       timeoutSeconds: 30,
+      held: true,
     });
     expect(callback).not.toHaveBeenCalled();
   });
