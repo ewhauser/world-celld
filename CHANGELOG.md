@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.12.0 (2026-11-30)
+
+## What's Changed
+* feat: authenticate flow-route deliveries with a callback secret and declare queueAuthMode by @ewhauser in https://github.com/ewhauser/world-celld/pull/116
+* feat!: upgrade to Workflow 5.8 and create spec 9 single-orchestrator runs by @ewhauser in https://github.com/ewhauser/world-celld/pull/119
+
+
+**Full Changelog**: https://github.com/ewhauser/world-celld/compare/v0.11.0...v0.12.0
+
 ## 0.11.0 (2026-11-22)
 
 ## What's Changed
