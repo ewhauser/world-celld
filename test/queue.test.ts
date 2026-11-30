@@ -155,6 +155,35 @@ describe('Queue (celld native Queue integration)', () => {
       expect(recordedEnqueues[0].envelope.notBefore).toBeDefined();
     });
 
+    it("routes a run's hintless message to the deployment its stored run is pinned to", async () => {
+      const resolveRunDeploymentId = vi
+        .fn<(runId: string) => Promise<string | undefined>>()
+        .mockImplementation(async (runId) => (runId === 'wrun_old' ? 'celld-default' : undefined));
+      const routed = createQueue({
+        env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+        deploymentId: 'stable',
+        deploymentUrls: {
+          stable: 'https://stable.internal/',
+          'celld-default': 'https://beta.internal/',
+        },
+        resolveRunDeploymentId,
+      });
+      // A spec 9 wake names only its run.
+      const wake = { runId: 'wrun_old', runSpecVersion: 9 };
+      await routed.queue('__wkf_workflow_test', wake);
+      await routed.queue('__wkf_workflow_test', wake);
+      expect(recordedEnqueues.map((entry) => entry.envelope.targetBaseUrl)).toEqual([
+        'https://beta.internal',
+        'https://beta.internal',
+      ]);
+      // A run's deployment never changes, so one lookup serves its life.
+      expect(resolveRunDeploymentId).toHaveBeenCalledOnce();
+      await expect(
+        routed.queue('__wkf_workflow_test', { runId: 'wrun_missing', runSpecVersion: 9 }),
+      ).rejects.toThrow(/no deployment routing hint/);
+      expect(recordedEnqueues).toHaveLength(2);
+    });
+
     it('refuses unknown or conflicting mapped deployment IDs before publication', async () => {
       const routed = createQueue({
         env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
@@ -489,7 +518,8 @@ describe('Queue (celld native Queue integration)', () => {
       expect(body.timeoutSeconds).toBe(30);
     });
 
-    it.each([-1, 0, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_QUEUE_DELAY_SECONDS + 1])(
+    // `0` is valid: a spec 9 handoff, or "continue at once" on an earlier run.
+    it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_QUEUE_DELAY_SECONDS + 1])(
       'rejects invalid handler timeoutSeconds %s as a transient failure',
       async (timeoutSeconds) => {
         const handler = vi.fn<QueueMessageHandler>().mockResolvedValue({ timeoutSeconds });

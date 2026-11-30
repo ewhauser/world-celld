@@ -30,6 +30,7 @@ export interface Harness {
     secret: string,
     envelope: NativeQueueEnvelope,
     attempt: number,
+    deliveryCount?: number,
   ): Promise<QueueDeliveryResult>;
   close(): Promise<void>;
 }
@@ -158,8 +159,8 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     queueMessages,
     queuePublications,
     queuePayloads,
-    deliverQueueMessage: (secret, envelope, attempt) =>
-      deliverQueueMessage(env, secret, envelope, attempt),
+    deliverQueueMessage: (secret, envelope, attempt, deliveryCount) =>
+      deliverQueueMessage(env, secret, envelope, attempt, deliveryCount),
     close: () =>
       new Promise<void>((resolve, reject) => {
         // Test clients may retain an active keep-alive connection after their

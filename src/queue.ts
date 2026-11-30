@@ -17,6 +17,7 @@
  */
 import { WorkflowWorldError } from '@workflow/errors';
 import {
+  isSingleOrchestratorMessage,
   MessageId,
   parseQueueName,
   QueuePayloadSchema,
@@ -30,8 +31,14 @@ import { debug } from './util.js';
 import { timingSafeEqual } from './timing-safe.js';
 import {
   CALLBACK_SECRET_HEADER,
+  DELIVERY_COUNT_HEADER,
+  INVOCATION_STARTED_AT_HEADER,
   nativeQueueDelaySeconds,
+  orchestratorGateMode,
+  parseQueueSuspension,
   queueClaimName,
+  type QueueSuspension,
+  suspensionCountsAsAttempt,
   type NativeQueueEnvelope,
   type NativeQueueSendOptions,
   type NativeQueueSendResult,
@@ -53,6 +60,7 @@ import {
 } from './deployment-routing.js';
 
 const MAX_TIMER_DELAY_MS = 0x7fffffff;
+const MAX_CACHED_RUN_DEPLOYMENTS = 4096;
 const MAX_TEST_PUMP_BACKOFF_MS = 60_000;
 
 function delay(milliseconds: number): Promise<void> {
@@ -91,6 +99,14 @@ export function computeBackoff(attempt: number): number {
   return Math.min(60, 2 ** attempt);
 }
 
+function redeliveredEnvelope(envelope: PumpEnvelope, suspension: QueueSuspension): PumpEnvelope {
+  return {
+    ...envelope,
+    attempt: envelope.attempt + (suspensionCountsAsAttempt(suspension) ? 1 : 0),
+    deliveryCount: envelope.deliveryCount + 1,
+  };
+}
+
 type Pathname = 'flow';
 
 const QUEUE_PATHNAME: Pathname = 'flow';
@@ -123,6 +139,12 @@ export interface CelldQueueConfig {
    */
   baseUrl?: string;
   deploymentUrls?: DeploymentUrls;
+  /**
+   * The deployment a stored run is pinned to, or `undefined` when there is no
+   * such run. Routes a run's message that carries no deployment hint (spec 9
+   * wakes carry only the run ID) when `deploymentUrls` is set.
+   */
+  resolveRunDeploymentId?: (runId: string) => Promise<string | undefined>;
   /** Per-job HTTP request timeout (ms) for the test pump. Default/max: 300_000 */
   httpTimeoutMs?: number;
   /** Maximum retry attempts in the test pump before dropping a job. Default: 5 */
@@ -143,7 +165,10 @@ export interface CelldQueueConfig {
 interface PumpEnvelope {
   messageId: string;
   queueName: ValidQueueName;
+  /** Deliveries that count toward the runtime's delivery cap. */
   attempt: number;
+  /** Every delivery of this message, handoffs included (1 on the first). */
+  deliveryCount: number;
   message: QueuePayload;
   idempotencyKey?: string;
   targetBaseUrl: string;
@@ -224,7 +249,11 @@ function createTestPump(config: CelldQueueConfig) {
       );
       return;
     }
-    const next: PumpEnvelope = { ...envelope, attempt: envelope.attempt + 1 };
+    const next: PumpEnvelope = {
+      ...envelope,
+      attempt: envelope.attempt + 1,
+      deliveryCount: envelope.deliveryCount + 1,
+    };
     const backoff = Math.min(
       MAX_TEST_PUMP_BACKOFF_MS,
       baseBackoffMs * 2 ** Math.min(next.attempt - 1, 30),
@@ -248,6 +277,7 @@ function createTestPump(config: CelldQueueConfig) {
       'x-vqs-queue-name': envelope.queueName,
       'x-vqs-message-id': envelope.messageId,
       'x-vqs-message-attempt': String(envelope.attempt),
+      [DELIVERY_COUNT_HEADER]: String(envelope.deliveryCount),
     };
     if (config.callbackSecret) {
       headers[CALLBACK_SECRET_HEADER] = config.callbackSecret;
@@ -288,17 +318,20 @@ function createTestPump(config: CelldQueueConfig) {
       } catch {
         parsed = null;
       }
-      const timeoutSeconds = (parsed as { timeoutSeconds?: number } | null)?.timeoutSeconds;
+      const suspension = parseQueueSuspension(parsed);
       const now = Date.now();
-      const redeliveryAt = queueDelayDeadline(
-        now,
-        timeoutSeconds,
-        1,
-        MAX_QUEUE_DERIVED_DEADLINE_HEADROOM_MS,
-      );
-      if (redeliveryAt !== null) {
+      const redeliveryAt =
+        suspension &&
+        queueDelayDeadline(
+          now,
+          suspension.timeoutSeconds,
+          0,
+          MAX_QUEUE_DERIVED_DEADLINE_HEADROOM_MS,
+        );
+      if (suspension && redeliveryAt) {
         // Same message re-delivered later: the idempotency key stays claimed.
-        void delayFor(redeliveryAt - now).then(() => enqueue(pathname, envelope));
+        const next = redeliveredEnvelope(envelope, suspension);
+        void delayFor(redeliveryAt - now).then(() => enqueue(pathname, next));
         return;
       }
     }
@@ -373,6 +406,20 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
     throw new Error('world-celld queue missing WORKFLOW_QUEUE binding');
   }
   const generateMessageId = monotonicFactory();
+  // A run's deployment never changes, so a lookup is cached for its life.
+  const runDeployments = new Map<string, string>();
+  async function storedRunDeploymentId(runId: string): Promise<string | undefined> {
+    const cached = runDeployments.get(runId);
+    if (cached !== undefined) return cached;
+    const resolved = await config.resolveRunDeploymentId?.(runId);
+    if (resolved !== undefined) {
+      if (runDeployments.size >= MAX_CACHED_RUN_DEPLOYMENTS) {
+        runDeployments.delete(runDeployments.keys().next().value!);
+      }
+      runDeployments.set(runId, resolved);
+    }
+    return resolved;
+  }
   const testPump = createTestPump({ ...config, callbackSecret });
 
   return {
@@ -415,10 +462,16 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
       if (targetIds.some((id) => id !== targetIds[0])) {
         throw new Error('world-celld: queue deployment hints disagree');
       }
-      const targetId = targetIds[0] ?? deploymentId;
+      // Without a hint, a run's message goes to the deployment the stored run
+      // is pinned to (the worker routes it the same way on delivery).
       if (deploymentUrls && runId && targetIds.length === 0) {
-        throw new Error('world-celld: queued run has no deployment routing hint');
+        const pinned = await storedRunDeploymentId(runId);
+        if (pinned === undefined) {
+          throw new Error('world-celld: queued run has no deployment routing hint');
+        }
+        targetIds.push(pinned);
       }
+      const targetId = targetIds[0] ?? deploymentId;
       if (!deploymentUrls && opts?.deploymentId && targetId !== deploymentId) {
         throw new Error(`world-celld: no callback URL configured for deployment ${targetId}`);
       }
@@ -441,6 +494,7 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
             messageId,
             queueName,
             attempt: 1,
+            deliveryCount: 1,
             message: parsedMessage.data,
             idempotencyKey: opts?.idempotencyKey,
             targetBaseUrl,
@@ -473,6 +527,7 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
         idempotencyKey: opts?.idempotencyKey,
         body,
         notBefore,
+        orchestratorGate: orchestratorGateMode(parsedMessage.data, runId),
       };
       const published = await env.WORKFLOW_QUEUE.send(envelope, {
         delaySeconds: nativeQueueDelaySeconds(notBefore, Date.now()),
@@ -525,6 +580,21 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
         } catch {
           return Response.json({ error: 'Invalid x-vqs-message-attempt header' }, { status: 400 });
         }
+        // Optional: a sender that predates them omits both, and the runtime
+        // then treats every delivery as a possible redelivery.
+        let deliveryCount: number | undefined;
+        let invocationStartedAt: number | undefined;
+        try {
+          const count = req.headers.get(DELIVERY_COUNT_HEADER);
+          if (count !== null)
+            deliveryCount = strictIntegerSetting(DELIVERY_COUNT_HEADER, count, 1, 1);
+          const started = req.headers.get(INVOCATION_STARTED_AT_HEADER);
+          if (started !== null) {
+            invocationStartedAt = strictIntegerSetting(INVOCATION_STARTED_AT_HEADER, started, 0, 0);
+          }
+        } catch {
+          return Response.json({ error: 'Invalid queue delivery headers' }, { status: 400 });
+        }
         try {
           // Tagged-JSON codec: revives Uint8Array payloads (runInput.input).
           let body: unknown;
@@ -541,7 +611,12 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
             attempt,
             queueName: reqQueueName,
             messageId: reqMessageId,
+            ...(deliveryCount === undefined ? {} : { deliveryCount }),
+            ...(invocationStartedAt === undefined ? {} : { invocationStartedAt }),
           });
+          // A spec 9 run's message reads `{ timeoutSeconds }` differently:
+          // `0` is a handoff, and any other delay redelivers the same message.
+          const singleOrchestrator = isSingleOrchestratorMessage(parsedBody.data);
           if (
             !('invoke' in parsedBody.data && parsedBody.data.invoke) &&
             result !== null &&
@@ -550,19 +625,23 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
             typeof result.timeoutSeconds === 'number'
           ) {
             if (
+              // `0`: a spec 9 handoff, or "continue at once" on an earlier run.
               queueDelayDeadline(
                 Date.now(),
                 result.timeoutSeconds,
-                1,
+                0,
                 MAX_QUEUE_DERIVED_DEADLINE_HEADROOM_MS,
               ) === null
             ) {
               throw new Error('Queue handler timeoutSeconds is out of range');
             }
-            return Response.json(
-              { timeoutSeconds: result.timeoutSeconds },
-              { status: 503, headers: { 'Retry-After': String(result.timeoutSeconds) } },
-            );
+            const suspension: QueueSuspension = singleOrchestrator
+              ? { timeoutSeconds: result.timeoutSeconds, singleOrchestrator: true }
+              : { timeoutSeconds: result.timeoutSeconds };
+            return Response.json(suspension, {
+              status: 503,
+              headers: { 'Retry-After': String(result.timeoutSeconds) },
+            });
           }
           return new Response(null, { status: 204 });
         } catch (error) {

@@ -43,6 +43,7 @@ import {
   EventSchema,
   getMaxEventsPerRun,
   HookClaimedFromSchema,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   HookSchema,
   isChildEntityCreationEvent,
   isTerminalStepStatus,
@@ -53,6 +54,7 @@ import {
   startHookId,
   ulidToDate,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   slotToEventId,
   StepSchema,
   validateAttributeChanges,
@@ -64,6 +66,29 @@ import type { ScheduleCleanupRequest } from './retention.js';
 
 /** Storage key for the run entity. */
 const RUN_KEY = 'run';
+/** The highest event-log position allocated to any write (`seq`). */
+export const EVENT_SEQUENCE_KEY = 'event_sequence';
+/**
+ * The positions allocated to in-band writes (`seqInBand`), the spec 9 writer
+ * fence. Absent until the first fenced write advances it, meaning
+ * {@link IN_BAND_SEQ_AT_RUN_CREATION}: `run_created` counts as in-band.
+ */
+export const IN_BAND_SEQUENCE_KEY = 'in_band_sequence';
+
+/** Spec versions this World stores and serves: spec 8 and the spec 9 single orchestrator. */
+export const MAX_SUPPORTED_SPEC_VERSION = SPEC_VERSION_SINGLE_ORCHESTRATOR;
+
+export function isSupportedSpecVersion(specVersion: number): boolean {
+  return specVersion === SPEC_VERSION_CURRENT || specVersion === SPEC_VERSION_SINGLE_ORCHESTRATOR;
+}
+
+function unsupportedSpecVersion(runId: string, specVersion: number): ApplyEventFailure {
+  return failure(
+    'RUN_NOT_SUPPORTED',
+    `Run "${runId}" uses unsupported specVersion ${specVersion}; this world supports ${SPEC_VERSION_CURRENT} and ${SPEC_VERSION_SINGLE_ORCHESTRATOR}`,
+    { runSpecVersion: specVersion },
+  );
+}
 const MAX_START_HOOK_RETENTION_MS = 365 * 24 * 60 * 60 * 1000;
 export const START_HOOK_REFUSAL_KEY = 'start-hook:refusal';
 
@@ -243,6 +268,19 @@ export function parseApplyEventRequest(value: unknown): ApplyEventRequest {
         throw new TypeError(`applyEvent params.${key} must be true when present`);
       }
     }
+    if (params.inBand !== undefined && typeof params.inBand !== 'boolean') {
+      throw new TypeError('applyEvent params.inBand must be a boolean');
+    }
+    if (
+      params.expectedSeqInBand !== undefined &&
+      (typeof params.expectedSeqInBand !== 'number' ||
+        !Number.isSafeInteger(params.expectedSeqInBand) ||
+        params.expectedSeqInBand < 0)
+    ) {
+      throw new TypeError(
+        'applyEvent params.expectedSeqInBand must be a non-negative safe integer',
+      );
+    }
   }
 
   let tokenHolder: ApplyEventRequest['tokenHolder'];
@@ -317,7 +355,9 @@ export type ApplyEventErrorCode =
   | 'HOOK_CLAIM_CANCELLED'
   | 'RUN_EXPIRED'
   | 'TOO_EARLY'
-  | 'RUN_NOT_SUPPORTED';
+  | 'RUN_NOT_SUPPORTED'
+  | 'IN_BAND_SUPERSEDED'
+  | 'IN_BAND_COUNT_REQUIRED';
 
 export interface ApplyEventFailure {
   ok: false;
@@ -332,6 +372,9 @@ export interface ApplyEventFailure {
   conflictingRunId?: string;
   reason?: 'invalid' | 'expired' | 'token_mismatch' | 'ordinary_run' | 'disabled';
   claimedBy?: { runId: string; hookId: string };
+  /** IN_BAND_SUPERSEDED only: the run's counters when the write was refused. */
+  seq?: number;
+  seqInBand?: number;
 }
 
 export interface ApplyEventSuccess {
@@ -359,6 +402,8 @@ export interface ApplyEventSuccess {
   maxEvents?: number;
   /** Deadline for publishing this authoritative mutation to derivative indexes. */
   indexPublicationExpiresAt?: number;
+  /** Fenced (in-band) writes only: the event-log positions this write took. */
+  allocated?: number;
   /** Set by the worker router after it published `run` to the run catalog. */
   runIndexPublished?: true;
   /** Set by the worker router after it released `releasedHooks` from the hook indexes. */
@@ -382,7 +427,14 @@ function failure(
   message: string,
   extra?: Pick<
     ApplyEventFailure,
-    'retryAfterSeconds' | 'runSpecVersion' | 'token' | 'claimedBy' | 'conflictingRunId' | 'reason'
+    | 'retryAfterSeconds'
+    | 'runSpecVersion'
+    | 'token'
+    | 'claimedBy'
+    | 'conflictingRunId'
+    | 'reason'
+    | 'seq'
+    | 'seqInBand'
   >,
 ): ApplyEventFailure {
   return { ok: false, code, message, ...extra };
@@ -525,13 +577,13 @@ export async function applyEvent(
   const { runId, data, now } = ctx;
   const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
 
-  if (specVersion !== SPEC_VERSION_CURRENT) {
-    return failure(
-      'RUN_NOT_SUPPORTED',
-      `Run "${runId}" uses unsupported specVersion ${specVersion}; this world requires ${SPEC_VERSION_CURRENT}`,
-      { runSpecVersion: specVersion },
-    );
-  }
+  if (!isSupportedSpecVersion(specVersion)) return unsupportedSpecVersion(runId, specVersion);
+  // A spec 9 in-band write is stored at the time its orchestrator handed the
+  // outcome to the workflow (run-ahead), which replay reads back.
+  const eventTime =
+    ctx.params?.inBand === true && ctx.params.occurredAt ? ctx.params.occurredAt : now;
+  /** Spec 9 lazy step starts keep their creation on the start alone. */
+  let creationOnStart = false;
 
   /** Build and validate the stored event BEFORE anything is persisted. */
   const buildEvent = (record: Record<string, unknown>): Event => {
@@ -539,7 +591,7 @@ export async function applyEvent(
       ...record,
       runId,
       eventId: ctx.nextEventId(),
-      createdAt: now,
+      createdAt: eventTime,
       occurredAt: ctx.params?.occurredAt,
       resumeId: ctx.params?.resumeId,
       specVersion,
@@ -552,6 +604,7 @@ export async function applyEvent(
     }
     if (
       record.eventType === 'step_started' &&
+      !creationOnStart &&
       withMeta.eventData !== null &&
       typeof withMeta.eventData === 'object'
     ) {
@@ -746,12 +799,11 @@ export async function applyEvent(
   // ============================================================
   // WORKFLOW 5 PROTOCOL BOUNDARY
   // ============================================================
-  if (currentRun && currentRun.specVersion !== SPEC_VERSION_CURRENT) {
-    return failure(
-      'RUN_NOT_SUPPORTED',
-      `Run "${runId}" uses unsupported specVersion ${currentRun.specVersion}; this world requires ${SPEC_VERSION_CURRENT}`,
-      { runSpecVersion: currentRun.specVersion },
-    );
+  if (
+    currentRun &&
+    (currentRun.specVersion === undefined || !isSupportedSpecVersion(currentRun.specVersion))
+  ) {
+    return unsupportedSpecVersion(runId, currentRun.specVersion ?? 0);
   }
 
   // ============================================================
@@ -806,6 +858,11 @@ export async function applyEvent(
     data.eventType === 'step_retrying'
   ) {
     const lazyStepStart = data.eventType === 'step_started' && isChildEntityCreationEvent(data);
+    // A single-orchestrator run (spec >= 9) records an inline step's creation
+    // on its first step_started alone: no synthetic step_created, and the
+    // start keeps its input.
+    creationOnStart =
+      lazyStepStart && (currentRun?.specVersion ?? specVersion) >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
     validatedStep = await store.get<Step>(`${STEP_KEY_PREFIX}${data.correlationId}`);
     if (!validatedStep) {
       if (!lazyStepStart) {
@@ -1191,21 +1248,26 @@ export async function applyEvent(
             specVersion,
           }),
         );
-        const createdEvent = buildEvent({
-          eventType: 'step_created',
-          correlationId: data.correlationId,
-          eventData: {
-            stepName: data.eventData.stepName,
-            workflowName: data.eventData.workflowName,
-            input: data.eventData.input,
-          },
-        });
         await store.put(`${STEP_KEY_PREFIX}${data.correlationId}`, step);
         await store.put(
           creationIndexKey(STEP_CREATED_KEY_PREFIX, step.createdAt, step.stepId),
           step.stepId,
         );
-        await putEvent(createdEvent);
+        // Spec 8 replay reads the synthetic step_created at the position
+        // before this start.
+        if (!creationOnStart) {
+          await putEvent(
+            buildEvent({
+              eventType: 'step_created',
+              correlationId: data.correlationId,
+              eventData: {
+                stepName: data.eventData.stepName,
+                workflowName: data.eventData.workflowName,
+                input: data.eventData.input,
+              },
+            }),
+          );
+        }
         stepCreated = true;
       }
       if (!step) {
@@ -1556,6 +1618,120 @@ export async function resolveForcedHookClaim(
   await store.put(hookClaimCancellationKey(`${request.claimId}:${request.claimId}`), cancellation);
   await store.put(hookClaimCancellationKey(`-:${request.claimId}`), cancellation);
   return { journaled: false, hook: null };
+}
+
+/** A run's sequencer counters: every allocated position, and the in-band ones. */
+export interface EventLogCounters {
+  seq: number;
+  seqInBand: number;
+}
+
+/** Read the counters a fenced write or a list snapshot needs, in the caller's transaction. */
+export async function readEventLogCounters(store: EventStore): Promise<EventLogCounters> {
+  const values = await getMany<number>(store, [EVENT_SEQUENCE_KEY, IN_BAND_SEQUENCE_KEY]);
+  return countersFrom(values.get(EVENT_SEQUENCE_KEY), values.get(IN_BAND_SEQUENCE_KEY));
+}
+
+export function countersFrom(
+  seq: number | undefined,
+  seqInBand: number | undefined,
+): EventLogCounters {
+  return { seq: seq ?? 0, seqInBand: seqInBand ?? IN_BAND_SEQ_AT_RUN_CREATION };
+}
+
+/**
+ * {@link applyEvent} behind the spec 9 in-band writer fence. The caller runs
+ * it inside the run's single serialized transaction and persists the
+ * returned counters when they changed.
+ *
+ * - An in-band write (`params.inBand`) other than `run_created` must carry
+ *   `expectedSeqInBand` equal to the run's in-band count, or it is refused
+ *   before anything is read or written: a stale orchestrator touches no
+ *   entity state and allocates no position.
+ * - An accepted in-band write advances the in-band count by the positions
+ *   it allocated, reported as `allocated`. A resilient `run_started` that
+ *   also wrote the run's `run_created` reports one: the creation holds the
+ *   in-band position every run starts with.
+ * - Out-of-band writes move only `seq`.
+ */
+export async function applyFencedEvent(
+  store: EventStore,
+  request: ApplyEventRequest,
+  now: Date,
+  counters: EventLogCounters,
+): Promise<{ outcome: ApplyEventOutcome; counters: EventLogCounters }> {
+  const params = request.params;
+  const fenced = params?.inBand === true && request.data.eventType !== 'run_created';
+  if (fenced) {
+    const expected = params.expectedSeqInBand;
+    if (expected === undefined) {
+      return {
+        outcome: failure(
+          'IN_BAND_COUNT_REQUIRED',
+          `An in-band write to run ${request.runId} must carry expectedSeqInBand`,
+        ),
+        counters,
+      };
+    }
+    if (expected !== counters.seqInBand) {
+      return {
+        outcome: failure(
+          'IN_BAND_SUPERSEDED',
+          `In-band write on run ${request.runId} expected seqInBand ${expected}, but the run is at ${counters.seqInBand}. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.`,
+          { seq: counters.seq, seqInBand: counters.seqInBand },
+        ),
+        counters,
+      };
+    }
+  }
+
+  let seq = counters.seq;
+  const outcome = await applyEvent(store, {
+    ...request,
+    nextEventId: () => slotToEventId(++seq),
+    now,
+  });
+  if (!outcome.ok) return { outcome, counters };
+  if (!fenced) return { outcome, counters: { ...counters, seq } };
+
+  const bootstrapped = request.data.eventType === 'run_started' && outcome.runCreated ? 1 : 0;
+  const allocated = Math.max(0, seq - counters.seq - bootstrapped);
+  outcome.allocated = allocated;
+  return { outcome, counters: { seq, seqInBand: counters.seqInBand + allocated } };
+}
+
+/** One `events.list` page with the sequencer state read before it. */
+export interface EventListPage {
+  data: Event[];
+  cursor: string | null;
+  hasMore: boolean;
+  /** Read in the listing's transaction, before the page (spec 9 fence). */
+  snapshot: EventLogCounters;
+  /** The run's event ceiling, as run_started reports it. */
+  maxEvents?: number;
+}
+
+export function withEventLogSnapshot(
+  page: { data: Event[]; cursor: string | null; hasMore: boolean },
+  counters: EventLogCounters,
+): EventListPage {
+  return {
+    ...page,
+    snapshot: { seq: counters.seq, seqInBand: counters.seqInBand },
+    // A spec 9 delivery after the first writes no run_started, so it
+    // enforces the ceiling from its log load.
+    ...(counters.seq > 0 ? { maxEvents: getMaxEventsPerRun() } : {}),
+  };
+}
+
+/** Persist counters a fenced apply moved; leaves an idempotent replay read-only. */
+export async function persistEventLogCounters(
+  store: EventStore,
+  before: EventLogCounters,
+  after: EventLogCounters,
+): Promise<void> {
+  if (after.seq !== before.seq) await store.put(EVENT_SEQUENCE_KEY, after.seq);
+  if (after.seqInBand !== before.seqInBand) await store.put(IN_BAND_SEQUENCE_KEY, after.seqInBand);
 }
 
 /**
