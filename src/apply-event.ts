@@ -357,7 +357,8 @@ export type ApplyEventErrorCode =
   | 'TOO_EARLY'
   | 'RUN_NOT_SUPPORTED'
   | 'IN_BAND_SUPERSEDED'
-  | 'IN_BAND_COUNT_REQUIRED';
+  | 'IN_BAND_COUNT_REQUIRED'
+  | 'WAIT_COMPLETION_IN_BAND_ONLY';
 
 export interface ApplyEventFailure {
   ok: false;
@@ -845,6 +846,25 @@ export async function applyEvent(
         `Cannot set attributes on run in terminal state "${currentRun.status}"`,
       );
     }
+  }
+
+  // ============================================================
+  // GUARDS: single-orchestrator wait completion
+  // ============================================================
+  // A spec 9 run's waits are completed only by its orchestrator, which runs
+  // ahead of far-off waits on that assumption: an out-of-band completion could
+  // land below its speculative writes. Refused before anything is written or
+  // allocated; waking the run asks the orchestrator to write it instead. A
+  // spec 8 run's wakeUp() still completes its waits out-of-band.
+  if (
+    data.eventType === 'wait_completed' &&
+    ctx.params?.inBand !== true &&
+    (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+  ) {
+    return failure(
+      'WAIT_COMPLETION_IN_BAND_ONLY',
+      "On a single-orchestrator run, wait_completed is written only by the run's orchestrator. Wake the run instead; its orchestrator completes the wait.",
+    );
   }
 
   // ============================================================
