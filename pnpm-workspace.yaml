@@ -7,8 +7,6 @@ overrides:
   '@hono/node-server@<1.19.15': 1.19.15
   'brace-expansion@>=2.0.0 <2.1.6': 2.1.6
   'brace-expansion@>=5.0.0 <5.0.11': 5.0.11
-  # GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f (Workflow →
-  # @vercel/cli-exec → execa). 7.1.1 is the first release patched for all three.
   'cross-spawn@>=7.0.0 <7.1.1': 7.1.1
   'devalue@>=5.0.0 <5.9.3': 5.9.3
   'hono@<4.12.34': 4.12.34
@@ -33,28 +31,34 @@ minimumReleaseAge: 10080
 minimumReleaseAgeIgnoreMissingTime: false
 minimumReleaseAgeExclude:
   - '@ewhauser/*'
-  # The 2026-11-24 Workflow release (World 5.4.0 / core 5.8.0), taken before
-  # it ages past the window so the adapter can target the spec 10 engine.
+  # The 2026-12-09 Workflow release (World 5.4.4 / core 5.9.2) and the Vercel
+  # helpers it pulls in, taken before they age past the window so the adapter
+  # enforces the in-band wait_completed rule core 5.8.1+ run-ahead relies on.
   # Exact versions only; these lines can go once they are older than 7 days
-  # (2026-12-01).
-  - '@workflow/astro@5.0.15'
-  - '@workflow/builders@5.1.6'
-  - '@workflow/cli@5.3.3'
-  - '@workflow/core@5.8.0'
-  - '@workflow/errors@5.2.0'
-  - '@workflow/nest@5.1.13'
-  - '@workflow/next@5.1.6'
-  - '@workflow/nitro@5.0.15'
-  - '@workflow/nuxt@5.0.15'
-  - '@workflow/rollup@5.0.15'
-  - '@workflow/sveltekit@5.0.15'
-  - '@workflow/vite@5.0.15'
-  - '@workflow/web@5.3.3'
-  - '@workflow/world-local@5.6.0'
-  - '@workflow/world-testing@5.1.6'
-  - '@workflow/world-vercel@5.8.0'
-  - '@workflow/world@5.4.0'
-  - 'workflow@5.8.0'
+  # (2026-12-16).
+  - '@workflow/astro@5.0.20'
+  - '@workflow/builders@5.1.11'
+  - '@workflow/cli@5.4.1'
+  - '@workflow/core@5.9.2'
+  - '@workflow/errors@5.2.4'
+  - '@workflow/nest@5.2.2'
+  - '@workflow/next@5.1.11'
+  - '@workflow/nitro@5.0.20'
+  - '@workflow/nuxt@5.0.20'
+  - '@workflow/rollup@5.0.20'
+  - '@workflow/sveltekit@5.0.20'
+  - '@workflow/swc-plugin@5.1.0'
+  - '@workflow/utils@5.2.1'
+  - '@workflow/vite@5.0.20'
+  - '@workflow/web@5.6.2'
+  - '@workflow/world-local@5.6.4'
+  - '@workflow/world-testing@5.1.11'
+  - '@workflow/world-vercel@5.9.2'
+  - '@workflow/world@5.4.4'
+  - 'workflow@5.9.2'
+  - '@vercel/cli-config@0.5.0'
+  - '@vercel/cli-exec@1.1.0'
+  - '@vercel/oidc@5.0.2'
   # Security fix for GHSA-ch52-4w7c-c8xp; no older patched release exists.
   - 'http-cache-semantics@4.3.0'
   # Exact bootstrap exceptions: these direct requirements had no release old

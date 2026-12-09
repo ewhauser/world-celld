@@ -33,7 +33,7 @@ the run holding it: that run journals `hook_disposed` naming the claimer, and a
 delivery that had already resolved it fails with `HookForceClaimedError`, which
 `resumeHook()` follows to the new owner. A token held by a run below spec v8 is
 not taken; the creation gets a `hook_conflict` marked `victim-spec-version`.
-With `experimental_minRetention`, a hook's token stays reserved after its run
+With `minRetention` (`experimental_minRetention` before Workflow 5.9), a hook's token stays reserved after its run
 ends until `tokenRetentionUntil`. `hooks.getByToken` still returns that hook,
 but it cannot be resumed, and a forced creation takes it over silently.
 Disposing the hook releases the token at once. The protocol is described in
@@ -44,8 +44,8 @@ the application.
 
 ### Atomic start Hooks (Eve 1.1)
 
-With a Workflow SDK that supports `start({ experimental_hook })` (such as
-Workflow 5.5), the adapter can admit a run and create its initial Hook together.
+With a Workflow SDK that supports `start({ hook })` (named
+`experimental_hook` before Workflow 5.9), the adapter can admit a run and create its initial Hook together.
 A duplicate token produces a `HookConflictError` naming the owning run; the
 losing candidate creates no run or Hook. The caller's candidate run ID is
 preserved, including when the queue delivery reaches storage first.
@@ -84,6 +84,10 @@ The adapter mints spec 9 when the connected worker fences in-band writes:
   in the same transaction, before it touches any state, and `events.list`
   returns both counters (`snapshot`) read with the page. Out-of-band writes
   (background steps, `resumeHook()`, `cancel()`) move only the event sequence.
+  Only the orchestrator completes a wait: an out-of-band `wait_completed` is
+  refused with a 409 `wait-completion-in-band-only` before anything is written,
+  so `run.wakeUp()` sends a wake message instead. Spec 8 runs still complete
+  waits out-of-band.
 - **Queue.** Deliveries report `deliveryCount` and `invocationStartedAt`. On a
   spec 9 run, `{ timeoutSeconds: 0 }` hands the message off (redelivered at
   once, not counted as an attempt) and any other delay redelivers the same

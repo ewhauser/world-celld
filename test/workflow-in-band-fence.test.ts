@@ -84,6 +84,24 @@ describe('celld spec 9 negotiation and storage', () => {
     expect(page.snapshot).toEqual({ seq: 3, seqInBand: IN_BAND_SEQ_AT_RUN_CREATION });
   });
 
+  it('lets a spec 8 run complete a wait out-of-band, as its wakeUp() does', async () => {
+    const result = await world.events.create(null, { ...created, specVersion: 8 });
+    const runId = result.run?.runId ?? '';
+    await world.events.create(runId, { eventType: 'run_started', specVersion: 8 });
+    await world.events.create(runId, {
+      eventType: 'wait_created',
+      correlationId: 'wait_1',
+      specVersion: 8,
+      eventData: { resumeAt: new Date() },
+    });
+    const completed = await world.events.create(runId, {
+      eventType: 'wait_completed',
+      correlationId: 'wait_1',
+      specVersion: 8,
+    });
+    expect(completed.wait).toMatchObject({ status: 'completed' });
+  });
+
   it('counts a resilient start that also creates the run as one in-band position', async () => {
     const runId = `wrun_${ulid()}`;
     const started = await world.events.create(

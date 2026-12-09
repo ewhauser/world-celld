@@ -255,6 +255,7 @@ const APPLY_EVENT_ERROR_CODES = new Set<string>([
   'RUN_NOT_SUPPORTED',
   'IN_BAND_SUPERSEDED',
   'IN_BAND_COUNT_REQUIRED',
+  'WAIT_COMPLETION_IN_BAND_ONLY',
 ] satisfies ApplyEventErrorCode[]);
 
 interface ApplyEventWireFailure {
@@ -599,6 +600,12 @@ function throwOutcomeError(
       });
     case 'IN_BAND_COUNT_REQUIRED':
       throw new WorkflowWorldError(outcome.message, { status: 400, code: outcome.code });
+    case 'WAIT_COMPLETION_IN_BAND_ONLY':
+      // The same error world-local throws, so core's wake-up path recognizes it.
+      throw new WorkflowWorldError(outcome.message, {
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
     default: {
       const error = new WorkflowWorldError(outcome.message, {
         status: outcome.status,
