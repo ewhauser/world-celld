@@ -11,9 +11,12 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type {
+  BatchEventRequest,
+  CreateEventBatchParams,
   CreateEventParams,
   CreateEventRequest,
   Event,
+  EventBatchResult,
   EventListResponse,
   EventResult,
   EventsSubscribeOptions,
@@ -66,6 +69,8 @@ import { FleetTransportError } from './remote/errors.js';
 import { listRunsPage, MAX_RUN_LIST_LIMIT, type RunListRequest } from './run-list.js';
 import { compact } from './util.js';
 import { createRunEventFeed } from './event-feed.js';
+import type { ApplyEventBatchOutcome, ApplyEventBatchRequest } from './apply-event-batch.js';
+import { batchRequest, parseEventBatchResult } from './event-batch-client.js';
 import {
   type EventFeedPage,
   type EventFeedRequest,
@@ -81,6 +86,8 @@ import type { RunReadOutcome } from './retention.js';
 export interface WorkflowRunDOStub {
   applyEvent(request: ApplyEventRequest): Promise<ApplyEventOutcome>;
   applyStartHookEvent?(request: ApplyEventRequest): Promise<ApplyEventOutcome>;
+  /** `events.createBatch`; workers before it lack the method. */
+  applyEventBatch?(request: ApplyEventBatchRequest): Promise<ApplyEventBatchOutcome>;
   resolveHookTokenClaim(request: {
     hookId: string;
     token: string;
@@ -145,6 +152,11 @@ export interface WorkflowRunDONamespace {
    * said so: the World then offers `events.subscribe`.
    */
   readonly eventFeed?: boolean;
+  /**
+   * The run cells serve `applyEventBatch`. Set only when the connected
+   * worker said so: the World then offers `events.createBatch`.
+   */
+  readonly eventBatch?: boolean;
   /**
    * The run cells serve `waitForTerminalRun`. Set only when the connected
    * worker said so: the World then offers `runs.waitForTerminalStatus`.
@@ -766,6 +778,32 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         })
       : undefined;
 
+  /**
+   * `events.createBatch`: one run-cell call per batch, applied in one
+   * transaction behind one in-band fence check (see apply-event-batch.ts).
+   */
+  const createBatch = async (
+    runId: string,
+    events: BatchEventRequest[],
+    params?: CreateEventBatchParams,
+  ): Promise<EventBatchResult> => {
+    const request = batchRequest(runId, events, params);
+    const stub = getRunDO(runId);
+    if (!stub.applyEventBatch) {
+      throw new WorkflowWorldError('world-celld: run cells serve no event batch');
+    }
+    const wireOutcome: unknown = await stub.applyEventBatch(request);
+    if (isRecord(wireOutcome) && wireOutcome.ok === true) {
+      return parseEventBatchResult(wireOutcome, request.items.length);
+    }
+    // A request-level refusal has the single create's failure shape.
+    const parsed = parseApplyEventOutcome(wireOutcome);
+    if (parsed.kind === 'success') {
+      throw new FleetTransportError('world-celld: malformed applyEventBatch outcome');
+    }
+    return throwOutcomeError(parsed.outcome, runId, request.items[0].data);
+  };
+
   return {
     runs: {
       get: runsGet,
@@ -1196,6 +1234,9 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           hasMore,
         };
       },
+      // Offered only when the worker serves it: the method's presence is
+      // the capability, and the runtime then batches a suspension's writes.
+      ...(env.WORKFLOW_DB.eventBatch === true ? { createBatch } : {}),
       // Offered only when the worker serves the feed: the runtime lingers
       // only on a World that has it, and polls one that does not.
       ...(eventFeed

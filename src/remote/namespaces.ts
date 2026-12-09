@@ -32,6 +32,7 @@ interface MethodSpec {
 const RUNS: MethodSpec = {
   methods: [
     'applyEvent',
+    'applyEventBatch',
     'applyStartHookEvent',
     'getLifecycleStatus',
     'getRun',
@@ -49,6 +50,7 @@ const RUNS: MethodSpec = {
   ],
   mutating: new Set([
     'applyEvent',
+    'applyEventBatch',
     'applyStartHookEvent',
     'scheduleCleanup',
     'cleanupNow',
@@ -160,6 +162,8 @@ export interface RemoteEnvCapabilities {
   inBandFence?: boolean;
   /** The worker's run cells serve `waitForEvents`, the live event feed. */
   eventFeed?: boolean;
+  /** The worker's run cells serve `applyEventBatch` (`events.createBatch`). */
+  eventBatch?: boolean;
   /** The worker's run cells serve `waitForTerminalRun` (`runs.waitForTerminalStatus`). */
   runStatusWait?: boolean;
 }
@@ -199,6 +203,7 @@ export function createRemoteEnv(
       ...makeRunNamespace(transport),
       ...(capabilities.inBandFence === true ? { inBandFence: true } : {}),
       ...(capabilities.eventFeed === true ? { eventFeed: true } : {}),
+      ...(capabilities.eventBatch === true ? { eventBatch: true } : {}),
       ...(capabilities.runStatusWait === true ? { runStatusWait: true } : {}),
     },
     WORKFLOW_STREAMS: makeStreamNamespace(transport),

@@ -48,6 +48,12 @@ import {
   STEP_CREATED_KEY_PREFIX,
   STEP_KEY_PREFIX,
 } from './apply-event.js';
+import {
+  applyEventBatch,
+  type ApplyEventBatchOutcome,
+  type ApplyEventBatchRequest,
+  parseApplyEventBatchRequest,
+} from './apply-event-batch.js';
 import { parse } from './vendor/shared/index.js';
 import { globalRunIndexKey, workflowRunIndexKey } from './retention.js';
 import { MAX_RUN_INDEX_PUBLICATION_LIFETIME_MS } from './lifecycle.js';
@@ -156,6 +162,21 @@ class MockWorkflowRunDOStub {
       }
     }
     return finalizeEventPage(this.store, outcome, request.params);
+  }
+
+  async applyEventBatch(request: ApplyEventBatchRequest): Promise<ApplyEventBatchOutcome> {
+    const result = this.applyChain.then(async () => {
+      const parsed = parseApplyEventBatchRequest(request);
+      const counters = await readEventLogCounters(this.store);
+      const applied = await applyEventBatch(this.store, parsed, new Date(), counters);
+      await persistEventLogCounters(this.store, counters, applied.counters);
+      return applied.outcome;
+    });
+    this.applyChain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 
   async resolveHookTokenClaim(request: {
@@ -799,6 +820,8 @@ class MockQueueProducer implements CelldQueueProducer {
  */
 class MockDurableObjectNamespace<T> {
   private stubs = new Map<string, T>();
+  /** Run cells only: they serve `applyEventBatch`, as the current worker's do. */
+  eventBatch?: boolean;
 
   constructor(private createStub: (name: string) => T) {}
 
@@ -820,9 +843,11 @@ class MockDurableObjectNamespace<T> {
 /**
  * Create mock environment for tests
  */
-export function createMockEnv() {
+export function createMockEnv(options: { eventBatch?: boolean } = {}) {
+  const runs = new MockDurableObjectNamespace((name) => new MockWorkflowRunDOStub(name));
+  runs.eventBatch = options.eventBatch ?? true;
   return {
-    WORKFLOW_DB: new MockDurableObjectNamespace((name) => new MockWorkflowRunDOStub(name)),
+    WORKFLOW_DB: runs,
     WORKFLOW_INDEX: new MockWorkflowIndex(),
     WORKFLOW_QUEUE: new MockQueueProducer(),
     WORKFLOW_STREAMS: new MockDurableObjectNamespace(() => new MockStreamDOStub()),

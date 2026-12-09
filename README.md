@@ -114,6 +114,20 @@ The adapter mints spec 9 when the connected worker fences in-band writes:
   to 280 ms, with less than half the full log loads (see
   `scripts/bench-event-feed.mjs`). The cost is about one feed read per event
   committed while a feed is live, the orchestrator's own writes included.
+- **Batched writes.** `events.createBatch` writes a suspension's step and wait
+  creations (up to 64 per batch on spec 9) with one run-cell call instead of
+  one per event. The cell applies the batch in one transaction behind one
+  in-band fence check for the whole block, so a stale orchestrator writes
+  nothing. A batch is not atomic: each event gets the result its own
+  `events.create` would have had, a refused event takes no position (the
+  accepted ones stay a dense block), and every later event for the same step
+  or wait is refused with it (409 `batch-earlier-item-failed`). A batch with
+  anything but step and wait events, more than 100 events or more than 16 MiB
+  is rejected whole with a 400. Spec 8 runs use the same method for their
+  fan-out writes. With a 5 ms hop and every step in the background, the last
+  of 64 parallel steps starts about 85 ms after the run is created instead of
+  555 ms, and the run finishes in about 110 ms instead of 590 ms, with a third
+  fewer run-cell writes.
 - **Waiting for a run to finish.** `runs.waitForTerminalStatus` lets
   `await run.returnValue` hold one long poll on the run cell
   (`waitForTerminalRun`, up to 20 s per request, below `rpcTimeoutMs`)
@@ -133,7 +147,8 @@ The adapter mints spec 9 when the connected worker fences in-band writes:
 `createWorld()` (which `WORKFLOW_TARGET_WORLD=@ewhauser/world-celld` uses)
 probes the worker and creates spec 9 runs only against one that fences; the
 synchronous `createCelldWorld()` cannot probe, so it keeps creating spec 8
-runs. Then upgrade every application process that calls `start()`, resumes
+runs. The same probe gates `events.createBatch`: an application ahead of
+its worker keeps writing one event at a time. Then upgrade every application process that calls `start()`, resumes
 hooks, receives webhooks, cancels runs or consumes the queue. Until all of them
 run this release, set `WORKFLOW_SPEC_VERSION=8` on the upgraded ones.
 `WORKFLOW_SPEC_VERSION=8` is also the opt-out; runs already created as spec 9
