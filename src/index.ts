@@ -19,6 +19,7 @@ import { createStreamer, type CelldStreamer } from './streamer.js';
 import type { CleanupRecord } from './retention.js';
 
 export type { CelldWorldConfig, CelldWorldEnv, IndexNamespace } from './config.js';
+export type { CallbackOidcConfig } from './callback-oidc.js';
 export type { CelldQueueProducer } from './queue.js';
 export type {
   NativeQueueEnvelope,
@@ -121,6 +122,7 @@ export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
     baseUrl: resolved.baseUrl,
     deploymentUrls: resolved.deploymentUrls,
     callbackSecret: resolved.callbackSecret,
+    callbackOidc: resolved.callbackOidc,
     resolveRunDeploymentId: async (runId) => {
       try {
         return (await storage.runs.get(runId, { resolveData: 'none' })).deploymentId;

@@ -157,6 +157,12 @@ export interface WorkerEnv {
   WORKFLOW_QUEUE_PAYLOADS?: QueuePayloadStore;
   WORLD_SECRET?: string;
   WORKFLOW_CALLBACK_SECRET?: string;
+  /**
+   * HTTP source of the workload identity token (an OIDC JWT) sent with every
+   * Queue delivery as `Authorization: Bearer`; apps verify it with
+   * CELLD_CALLBACK_OIDC_*.
+   */
+  WORKFLOW_CALLBACK_TOKEN_URL?: string;
   WORKFLOW_DEPLOYMENT_URLS?: string;
   WORKFLOW_RETENTION_MS?: string | number;
   WORKFLOW_RETENTION_BATCH_SIZE?: string | number;

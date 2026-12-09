@@ -81,6 +81,7 @@
   "dependencies": {
     "@workflow/errors": "5.2.0",
     "@workflow/world": "5.4.0",
+    "jose": "^6.2.19",
     "ulid": "^3.0.2"
   },
   "devDependencies": {

@@ -48,6 +48,11 @@ export interface HarnessOptions {
    * delivery as `x-workflow-callback-secret`.
    */
   callbackSecret?: string;
+  /**
+   * The worker's WORKFLOW_CALLBACK_TOKEN_URL var: where the Queue consumer
+   * reads the OIDC token it sends as `Authorization: Bearer`.
+   */
+  callbackTokenUrl?: string;
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -108,6 +113,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     WORKFLOW_QUEUE_PAYLOADS: createQueuePayloadStore(queuePayloadBucket),
     WORLD_SECRET: options.secret,
     WORKFLOW_CALLBACK_SECRET: options.callbackSecret,
+    WORKFLOW_CALLBACK_TOKEN_URL: options.callbackTokenUrl,
   };
 
   const router = createRouter(env);

@@ -13,6 +13,10 @@ describe('runtime configuration validation', () => {
     delete process.env.CELLD_FLEET_URL;
     delete process.env.CELLD_WORLD_SECRET;
     delete process.env.CELLD_CALLBACK_SECRET;
+    delete process.env.CELLD_CALLBACK_OIDC_ISSUER;
+    delete process.env.CELLD_CALLBACK_OIDC_AUDIENCE;
+    delete process.env.CELLD_CALLBACK_OIDC_SUBJECTS;
+    delete process.env.CELLD_CALLBACK_OIDC_JWKS_URL;
     delete process.env.WORKFLOW_DEPLOYMENT_URLS;
     delete (globalThis as { CELLD_ENV?: CelldWorldEnv }).CELLD_ENV;
   });
@@ -130,6 +134,39 @@ describe('runtime configuration validation', () => {
     const env = createMockEnv();
     expect(createCelldWorld({ env }).queueAuthMode).toBeUndefined();
     expect(createCelldWorld({ env, callbackSecret: 'secret' }).queueAuthMode).toBe('skip');
+  });
+
+  it('reads callback OIDC from config or CELLD_CALLBACK_OIDC_*', () => {
+    const oidc = {
+      issuer: 'https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE',
+      audience: 'world-celld-callback',
+      subjects: ['system:serviceaccount:celld:world-celld'],
+    };
+    expect(resolveConfig().callbackOidc).toBeUndefined();
+    vi.stubEnv('CELLD_CALLBACK_OIDC_ISSUER', oidc.issuer);
+    expect(() => resolveConfig()).toThrow(/must all be set/);
+    vi.stubEnv('CELLD_CALLBACK_OIDC_AUDIENCE', oidc.audience);
+    vi.stubEnv('CELLD_CALLBACK_OIDC_SUBJECTS', oidc.subjects[0]);
+    expect(resolveConfig().callbackOidc).toEqual(oidc);
+    expect(resolveConfig({ callbackOidc: { ...oidc, audience: 'other' } }).callbackOidc).toEqual({
+      ...oidc,
+      audience: 'other',
+    });
+    expect(() => resolveConfig({ callbackOidc: { ...oidc, subjects: [] } })).toThrow(/subjects/);
+  });
+
+  it("declares queueAuthMode 'skip' on the World with callback OIDC", () => {
+    const env = createMockEnv();
+    expect(
+      createCelldWorld({
+        env,
+        callbackOidc: {
+          issuer: 'https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE',
+          audience: 'world-celld-callback',
+          subjects: ['system:serviceaccount:celld:world-celld'],
+        },
+      }).queueAuthMode,
+    ).toBe('skip');
   });
 
   it('requires a secret whenever fleetUrl is configured', () => {

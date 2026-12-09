@@ -3,6 +3,7 @@ import type { QueuePayloadStore } from '../src/worker/queue-payload-store.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deliverQueueMessage, type QueueDeliveryEnv } from '../src/worker/queue-delivery.js';
 import type { NativeQueueEnvelope } from '../src/queue-protocol.js';
+import { resetCallbackTokenCache } from '../src/worker/callback-token.js';
 
 const envelope: NativeQueueEnvelope = {
   version: 1,
@@ -13,6 +14,10 @@ const envelope: NativeQueueEnvelope = {
   idempotencyKey: 'delivery-key',
   payloadKey: 'workflow-queue/wrun_delivery/msg_delivery',
 };
+
+function urlOf(input: string | URL | Request): string {
+  return typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+}
 
 function setup() {
   const claim = {
@@ -137,6 +142,57 @@ describe('internal Queue delivery', () => {
       );
     },
   );
+
+  describe('workload identity token', () => {
+    const TOKEN_URL = 'http://127.0.0.1:8099/token';
+    // Fake time is 1_000_000 ms, so exp 10_000 s is hours away.
+    const TOKEN = `${btoa('{"alg":"RS256"}')}.${btoa('{"exp":10000}')}.sig`.replace(/=/g, '');
+
+    beforeEach(() => resetCallbackTokenCache());
+    afterEach(() => resetCallbackTokenCache());
+
+    it('sends the token from WORKFLOW_CALLBACK_TOKEN_URL as a bearer header', async () => {
+      const { env, callback } = setup();
+      env.WORKFLOW_CALLBACK_TOKEN_URL = TOKEN_URL;
+      callback.mockImplementation(async (input) =>
+        urlOf(input) === TOKEN_URL
+          ? new Response(`${TOKEN}\n`)
+          : new Response(null, { status: 204 }),
+      );
+
+      expect(await deliverQueueMessage(env, 'secret', envelope, 1)).toEqual({ kind: 'complete' });
+
+      const delivery = callback.mock.calls.find(([input]) => urlOf(input) !== TOKEN_URL);
+      const headers = new Headers(delivery?.[1]?.headers);
+      expect(headers.get('authorization')).toBe(`Bearer ${TOKEN}`);
+      // The secret still travels alongside, for an app that checks either.
+      expect(headers.get('x-workflow-callback-secret')).toBe('callback-secret');
+    });
+
+    it('sends no bearer header without a token URL', async () => {
+      const { env, callback } = setup();
+      await deliverQueueMessage(env, 'secret', envelope, 1);
+      expect(new Headers(callback.mock.calls[0][1]?.headers).has('authorization')).toBe(false);
+    });
+
+    it('does not deliver, and releases the claim, when no token can be read', async () => {
+      const { env, claim, store, callback } = setup();
+      env.WORKFLOW_CALLBACK_TOKEN_URL = TOKEN_URL;
+      callback.mockImplementation(async (input) =>
+        urlOf(input) === TOKEN_URL
+          ? new Response('unavailable', { status: 503 })
+          : new Response(null, { status: 204 }),
+      );
+
+      await expect(deliverQueueMessage(env, 'secret', envelope, 1)).rejects.toThrow(
+        /callback token source returned 503/,
+      );
+      expect(callback.mock.calls.map(([input]) => urlOf(input))).toEqual([TOKEN_URL]);
+      expect(claim.releaseInflight).toHaveBeenCalled();
+      expect(claim.completeQueueMessage).not.toHaveBeenCalled();
+      expect(store.delete).not.toHaveBeenCalled();
+    });
+  });
 
   it('does not invoke the callback for a completed claim', async () => {
     const { env, claim, store, callback } = setup();

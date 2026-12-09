@@ -228,7 +228,7 @@ The runtime's own `'loopback'` mode does not fit this World: it checks a key
 that the app's processes share through a local data directory, and the fleet's
 Queue consumer has no access to that directory.
 
-When no callback secret is configured, the flow route stays unauthenticated and
+When neither a callback secret nor OIDC (below) is configured, the flow route stays unauthenticated and
 the World declares no `queueAuthMode`. The runtime then logs at startup that the
 World "declares no queueAuthMode". That warning is accurate: protect the route
 at the network edge, or set the secret. The World does not refuse to start
@@ -251,6 +251,92 @@ retries them with backoff and they go through once both sides match. A message
 that is still refused after the consumer's `max_retries` (100 in the shipped
 `celld-queue-worker` config) moves to the dead-letter queue, so keep that window
 short.
+
+### Authenticate deliveries with workload identity (OIDC)
+
+Instead of a shared secret, or alongside one, the fleet can present a
+short-lived OIDC token issued to its workload, and the app can verify it
+against the issuer's published keys. No long-lived secret has to be copied
+into the worker config or the apps.
+
+- On the worker, `vars.WORKFLOW_CALLBACK_TOKEN_URL` names an HTTP source of
+  the token. The Queue consumer reads it, caches it for up to a minute (never
+  past a minute before its `exp`), and sends it with every delivery as
+  `Authorization: Bearer <token>`. When no token can be read, the delivery is
+  not attempted and the message is retried.
+- On the app, `CELLD_CALLBACK_OIDC_ISSUER`, `CELLD_CALLBACK_OIDC_AUDIENCE`,
+  and `CELLD_CALLBACK_OIDC_SUBJECTS` (comma-separated), or
+  `createCelldWorld({ callbackOidc: { issuer, audience, subjects } })`, make
+  the flow route refuse, with a 401, any delivery whose token is not signed by
+  the issuer's keys, does not name the audience, has expired, or carries a
+  subject outside the list. Keys come from the issuer's
+  `/.well-known/openid-configuration`, or from `CELLD_CALLBACK_OIDC_JWKS_URL`
+  (`jwksUrl`) when set, and are cached. The World declares
+  `queueAuthMode: 'skip'`.
+
+The subject list is required. An issuer such as a Kubernetes cluster signs
+tokens for every workload it runs, and each workload chooses its own token
+audience, so only the subject identifies the fleet.
+
+With both a callback secret and OIDC configured, the app accepts a delivery
+that carries either one. The app needs outbound HTTPS to the issuer. Set
+`WORKFLOW_DEBUG=1` on the app to log why a token was refused.
+
+#### On EKS
+
+celld Workers have no filesystem, so the fleet Pods' projected
+ServiceAccount token reaches the worker through a sidecar that serves the
+token file on loopback. This example uses a dedicated audience and a
+BusyBox web server; any static file server will do:
+
+```yaml
+# Fleet Pod spec additions
+volumes:
+  - name: world-celld-identity
+    projected:
+      sources:
+        - serviceAccountToken:
+            path: token
+            audience: world-celld-callback
+            expirationSeconds: 3600
+containers:
+  - name: callback-token
+    image: busybox:1.37
+    args: ['httpd', '-f', '-p', '127.0.0.1:8099', '-h', '/var/run/world-celld']
+    volumeMounts:
+      - name: world-celld-identity
+        mountPath: /var/run/world-celld
+        readOnly: true
+```
+
+The kubelet rotates the token file before it expires. Then configure both
+sides:
+
+```sh
+# Primary worker vars
+WORKFLOW_CALLBACK_TOKEN_URL=http://127.0.0.1:8099/token
+
+# App
+CELLD_CALLBACK_OIDC_ISSUER=https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE
+CELLD_CALLBACK_OIDC_AUDIENCE=world-celld-callback
+CELLD_CALLBACK_OIDC_SUBJECTS=system:serviceaccount:celld:world-celld
+```
+
+The issuer is the cluster's OIDC issuer URL
+(`aws eks describe-cluster --query cluster.identity.oidc.issuer`). The
+subject is `system:serviceaccount:<namespace>:<serviceaccount>` of the fleet
+Pods. The app does not need an IAM OIDC provider or any AWS credentials: it
+reads the issuer's public keys directly.
+
+#### Moving from the callback secret to OIDC
+
+1. Deploy the token source and set `vars.WORKFLOW_CALLBACK_TOKEN_URL` on the
+   primary worker, keeping `WORKFLOW_CALLBACK_SECRET`. The worker now sends
+   both, and apps keep checking the secret.
+2. Set `CELLD_CALLBACK_OIDC_*` on every app the fleet delivers to and restart
+   them. They accept either the secret or a token.
+3. Remove `CELLD_CALLBACK_SECRET` from the apps, then
+   `WORKFLOW_CALLBACK_SECRET` from the worker.
 
 For overlapping Workflow builds, give each build a distinct `CELLD_DEPLOYMENT_ID`
 and keep its compiled workflow endpoints available while any of its runs remain
@@ -284,7 +370,7 @@ before starting v0.6.0, because that is not a rolling upgrade.
 
 Before either deploy, set `vars.WORLD_SECRET` in both copied Wrangler configs
 to the same secret from your secret manager. Set optional
-`vars.WORKFLOW_CALLBACK_SECRET` in the primary config and
+`vars.WORKFLOW_CALLBACK_SECRET` (or `vars.WORKFLOW_CALLBACK_TOKEN_URL`) in the primary config and
 `vars.WORKFLOW_RETENTION_MS` there to the desired maximum workflow age
 (for example, `"7776000000"` for 90 days). Use private deployment copies outside
 source control: celld persists these variables in the deployment stored in the
@@ -408,6 +494,7 @@ variable is shown below.
 | `fleetUrl`              | `CELLD_FLEET_URL`          | required                 |
 | `secret`                | `CELLD_WORLD_SECRET`       | required with `fleetUrl` |
 | `callbackSecret`        | `CELLD_CALLBACK_SECRET`    | unset (route open)       |
+| `callbackOidc`          | `CELLD_CALLBACK_OIDC_*`    | unset (route open)       |
 | `baseUrl`               | `WORKFLOW_BASE_URL`        | `http://localhost:$PORT` |
 | `deploymentId`          | `CELLD_DEPLOYMENT_ID`      | `celld-default`          |
 | `deploymentUrls`        | `WORKFLOW_DEPLOYMENT_URLS` | unset                    |
@@ -419,13 +506,14 @@ variable is shown below.
 
 The deployed worker also accepts these celld variables:
 
-| Variable                        | Default | Purpose                                                                                          |
-| ------------------------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `WORLD_SECRET`                  | none    | Required bearer secret for RPC routes                                                            |
-| `WORKFLOW_CALLBACK_SECRET`      | none    | Sent with deliveries as `x-workflow-callback-secret`; apps check it with `CELLD_CALLBACK_SECRET` |
-| `WORKFLOW_DEPLOYMENT_URLS`      | unset   | JSON map of pinned deployment IDs to callback URLs                                               |
-| `WORKFLOW_RETENTION_MS`         | `0`     | Maximum run age from creation; includes active runs                                              |
-| `WORKFLOW_RETENTION_BATCH_SIZE` | `128`   | Runs admitted by each cron sweep (maximum `1000`)                                                |
+| Variable                        | Default | Purpose                                                                                              |
+| ------------------------------- | ------- | ---------------------------------------------------------------------------------------------------- |
+| `WORLD_SECRET`                  | none    | Required bearer secret for RPC routes                                                                |
+| `WORKFLOW_CALLBACK_SECRET`      | none    | Sent with deliveries as `x-workflow-callback-secret`; apps check it with `CELLD_CALLBACK_SECRET`     |
+| `WORKFLOW_CALLBACK_TOKEN_URL`   | none    | Source of the OIDC token sent as `Authorization: Bearer`; apps check it with `CELLD_CALLBACK_OIDC_*` |
+| `WORKFLOW_DEPLOYMENT_URLS`      | unset   | JSON map of pinned deployment IDs to callback URLs                                                   |
+| `WORKFLOW_RETENTION_MS`         | `0`     | Maximum run age from creation; includes active runs                                                  |
+| `WORKFLOW_RETENTION_BATCH_SIZE` | `128`   | Runs admitted by each cron sweep (maximum `1000`)                                                    |
 
 Queue deadlines use fixed-width 13-digit epoch-millisecond keys. A requested
 `delaySeconds` or handler redelivery timeout is accepted only when its deadline

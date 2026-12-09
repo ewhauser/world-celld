@@ -10,6 +10,7 @@ import {
 } from '../queue-protocol.js';
 import { queueDelayDeadline } from '../validation.js';
 import { timingSafeEqual } from './auth.js';
+import { callbackToken } from './callback-token.js';
 import { deliveryQueueClaim } from './queue-claims.js';
 import type { QueueRunStub, WorkerEnv } from './router.js';
 import { configuredDeploymentUrl, parseDeploymentUrls } from '../deployment-routing.js';
@@ -33,6 +34,7 @@ export type QueueDeliveryEnv = Pick<
   | 'WORKFLOW_QUEUE_PAYLOADS'
   | 'WORLD_SECRET'
   | 'WORKFLOW_CALLBACK_SECRET'
+  | 'WORKFLOW_CALLBACK_TOKEN_URL'
   | 'WORKFLOW_DEPLOYMENT_URLS'
 >;
 
@@ -260,6 +262,11 @@ export async function deliverQueueMessage(
       if (count !== undefined) headers[DELIVERY_COUNT_HEADER] = String(count);
       if (env.WORKFLOW_CALLBACK_SECRET) {
         headers[CALLBACK_SECRET_HEADER] = env.WORKFLOW_CALLBACK_SECRET;
+      }
+      if (env.WORKFLOW_CALLBACK_TOKEN_URL) {
+        // Read per attempt (it is cached): a long re-run chain outlives a token.
+        // No token means no delivery: the error below leaves it for a retry.
+        headers.authorization = `Bearer ${await callbackToken(env.WORKFLOW_CALLBACK_TOKEN_URL)}`;
       }
       const callback = await fetch(
         `${targetBaseUrl.replace(/\/$/, '')}/.well-known/workflow/v1/flow`,

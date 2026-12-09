@@ -48,6 +48,11 @@
     "WORLD_SECRET": "",
     // Optional: forwarded as x-workflow-callback-secret on queue deliveries.
     "WORKFLOW_CALLBACK_SECRET": "",
+    // Optional: URL of a workload identity token source (e.g. a sidecar serving
+    // the Pod's projected ServiceAccount token). Its OIDC JWT is forwarded as
+    // `Authorization: Bearer` on queue deliveries; apps verify it with
+    // CELLD_CALLBACK_OIDC_*.
+    "WORKFLOW_CALLBACK_TOKEN_URL": "",
     // Optional trusted JSON map of persisted deployment IDs to immutable app
     // callback URLs. Keep celld-default mapped to its original beta build.
     "WORKFLOW_DEPLOYMENT_URLS": "",

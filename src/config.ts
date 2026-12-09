@@ -7,6 +7,11 @@ import type { WorkflowIndex } from './indexes.js';
 import { MAX_FLEET_RPC_TIMEOUT_MS } from './lifecycle.js';
 import { boundedIntegerOption, strictIntegerSetting } from './validation.js';
 import {
+  type CallbackOidcConfig,
+  callbackOidcFromEnv,
+  validateCallbackOidcConfig,
+} from './callback-oidc.js';
+import {
   type DeploymentUrls,
   parseDeploymentUrls,
   validateDeploymentUrls,
@@ -53,6 +58,19 @@ export interface CelldWorldConfig {
    */
   callbackSecret?: string;
   /**
+   * Workload identity (OIDC) for flow-route deliveries, instead of or
+   * alongside `callbackSecret`. The fleet's Queue consumer sends the token it
+   * reads from the worker's WORKFLOW_CALLBACK_TOKEN_URL as
+   * `Authorization: Bearer`; the flow route refuses (401) a delivery whose
+   * token is not signed by `issuer`'s keys, lacks `audience`, is expired, or
+   * names a subject outside `subjects`. When both are configured, either one
+   * is accepted. Either one makes the World declare `queueAuthMode: 'skip'`.
+   * Default: CELLD_CALLBACK_OIDC_ISSUER, CELLD_CALLBACK_OIDC_AUDIENCE,
+   * CELLD_CALLBACK_OIDC_SUBJECTS (comma-separated), and optional
+   * CELLD_CALLBACK_OIDC_JWKS_URL.
+   */
+  callbackOidc?: CallbackOidcConfig;
+  /**
    * Pre-built namespaces (used by tests and the in-process harness). When
    * provided, fleetUrl/secret are not used.
    */
@@ -94,6 +112,7 @@ export interface ResolvedCelldConfig {
   fleetUrl?: string;
   secret?: string;
   callbackSecret?: string;
+  callbackOidc?: CallbackOidcConfig;
   env?: CelldWorldEnv;
   deploymentId: string;
   baseUrl?: string;
@@ -165,6 +184,10 @@ export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
     fleetUrl: config?.fleetUrl ?? process.env.CELLD_FLEET_URL,
     secret: config?.secret ?? process.env.CELLD_WORLD_SECRET,
     callbackSecret: (config?.callbackSecret ?? process.env.CELLD_CALLBACK_SECRET) || undefined,
+    callbackOidc:
+      config?.callbackOidc !== undefined
+        ? validateCallbackOidcConfig(config.callbackOidc)
+        : callbackOidcFromEnv(),
     env: config?.env,
     deploymentId: config?.deploymentId ?? process.env.CELLD_DEPLOYMENT_ID ?? 'celld-default',
     baseUrl: config?.baseUrl,

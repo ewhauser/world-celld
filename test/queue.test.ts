@@ -8,6 +8,7 @@ import { SPEC_VERSION_CURRENT, type ValidQueueName } from '@workflow/world';
 import { WorkflowWorldError } from '@workflow/errors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createQueue } from '../src/queue.js';
+import type { CallbackTokenVerifier } from '../src/callback-oidc.js';
 import { parse, stringify } from '../src/vendor/shared/index.js';
 import { clearMockData, createMockEnv, recordedEnqueues } from '../src/test-mocks.js';
 import { MAX_QUEUE_SCHEDULE_TIMESTAMP_MS } from '../src/lifecycle.js';
@@ -747,6 +748,147 @@ describe('Queue (celld native Queue integration)', () => {
       await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledOnce());
       const headers = new Headers(fetchStub.mock.calls[0][1]?.headers);
       expect(headers.has('x-workflow-callback-secret')).toBe(false);
+    });
+  });
+
+  describe('callback OIDC token (Authorization: Bearer)', () => {
+    const GOOD_TOKEN = 'good.token.value';
+    const CALLBACK_SECRET = 'callback-secret-test';
+    const OIDC = {
+      issuer: 'https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLE',
+      audience: 'world-celld-callback',
+      subjects: ['system:serviceaccount:celld:world-celld'],
+    };
+
+    function oidcQueue(extra: { callbackSecret?: string } = {}) {
+      const verifier = vi.fn<CallbackTokenVerifier>(async (token) => token === GOOD_TOKEN);
+      const oidc = createQueue({
+        env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+        deploymentId: 'test-deployment',
+        callbackOidc: OIDC,
+        callbackTokenVerifier: verifier,
+        ...extra,
+      });
+      return { oidc, verifier };
+    }
+
+    it("declares queueAuthMode 'skip' with OIDC alone", () => {
+      expect(oidcQueue().oidc.queueAuthMode).toBe('skip');
+    });
+
+    it('rejects an invalid callbackOidc configuration', () => {
+      expect(() =>
+        createQueue({
+          env: { WORKFLOW_QUEUE: mockEnv.WORKFLOW_QUEUE },
+          deploymentId: 'test-deployment',
+          callbackOidc: { ...OIDC, subjects: [] },
+        }),
+      ).toThrow(/subjects/);
+    });
+
+    it('accepts a delivery whose bearer token verifies', async () => {
+      const handler = vi.fn<QueueMessageHandler>().mockResolvedValue(undefined);
+      const { oidc, verifier } = oidcQueue();
+      const queueHandler = oidc.createQueueHandler('workflow:', handler);
+
+      const response = await queueHandler(
+        vqsRequest(WORKFLOW_PAYLOAD, deliveryHeaders({ authorization: `Bearer ${GOOD_TOKEN}` })),
+      );
+
+      expect(response.status).toBe(204);
+      expect(handler).toHaveBeenCalledOnce();
+      expect(verifier).toHaveBeenCalledWith(GOOD_TOKEN);
+    });
+
+    it.each([
+      ['a token that does not verify', { authorization: 'Bearer bad.token.value' }],
+      ['a non-bearer scheme', { authorization: `Basic ${GOOD_TOKEN}` }],
+      ['no token', {}],
+      ['a callback secret OIDC alone does not accept', { 'x-workflow-callback-secret': 'guess' }],
+    ])('refuses a delivery with %s (401, handler not called)', async (_label, extra) => {
+      const handler = vi.fn<QueueMessageHandler>().mockResolvedValue(undefined);
+      const queueHandler = oidcQueue().oidc.createQueueHandler('workflow:', handler);
+
+      const response = await queueHandler(vqsRequest(WORKFLOW_PAYLOAD, deliveryHeaders(extra)));
+
+      expect(response.status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('refuses before validating headers or parsing the body', async () => {
+      const handler = vi.fn<QueueMessageHandler>();
+      const queueHandler = oidcQueue().oidc.createQueueHandler('workflow:', handler);
+
+      const response = await queueHandler(
+        new Request('http://localhost', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: 'Bearer bad' },
+          body: '{not json',
+        }),
+      );
+
+      expect(response.status).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('accepts either the secret or a token when both are configured', async () => {
+      const handler = vi.fn<QueueMessageHandler>().mockResolvedValue(undefined);
+      const queueHandler = oidcQueue({ callbackSecret: CALLBACK_SECRET }).oidc.createQueueHandler(
+        'workflow:',
+        handler,
+      );
+
+      const bySecret = await queueHandler(
+        vqsRequest(
+          WORKFLOW_PAYLOAD,
+          deliveryHeaders({ 'x-workflow-callback-secret': CALLBACK_SECRET }),
+        ),
+      );
+      const byToken = await queueHandler(
+        vqsRequest(WORKFLOW_PAYLOAD, deliveryHeaders({ authorization: `Bearer ${GOOD_TOKEN}` })),
+      );
+      const byNeither = await queueHandler(
+        vqsRequest(
+          WORKFLOW_PAYLOAD,
+          deliveryHeaders({
+            'x-workflow-callback-secret': 'wrong',
+            authorization: 'Bearer bad.token.value',
+          }),
+        ),
+      );
+
+      expect([bySecret.status, byToken.status, byNeither.status]).toEqual([204, 204, 401]);
+      expect(handler).toHaveBeenCalledTimes(2);
+    });
+
+    it('the test pump authenticates with a per-process secret under OIDC alone', async () => {
+      process.env.VITEST = 'true';
+      const { oidc } = oidcQueue();
+      const handler = vi.fn<QueueMessageHandler>().mockResolvedValue(undefined);
+      const queueHandler = oidc.createQueueHandler('__wkf_workflow_', handler);
+      const fetchStub = vi.fn<typeof fetch>(async (input, init) =>
+        queueHandler(new Request(input, init)),
+      );
+      vi.stubGlobal('fetch', fetchStub);
+
+      await oidc.start();
+      await oidc.queue('__wkf_workflow_q', WORKFLOW_PAYLOAD);
+
+      await vi.waitFor(() => expect(handler).toHaveBeenCalledOnce());
+      const sent = new Headers(fetchStub.mock.calls[0][1]?.headers).get(
+        'x-workflow-callback-secret',
+      );
+      expect(sent).toMatch(/^[0-9a-f]{64}$/);
+      // Another queue's pump secret is not accepted here.
+      const other = oidcQueue().oidc;
+      expect(
+        (
+          await other.createQueueHandler(
+            '__wkf_workflow_',
+            handler,
+          )(vqsRequest(WORKFLOW_PAYLOAD, deliveryHeaders({ 'x-workflow-callback-secret': sent! })))
+        ).status,
+      ).toBe(401);
     });
   });
 
