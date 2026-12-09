@@ -220,6 +220,7 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
   let active = false;
   let inBandFence = false;
   let eventFeed = false;
+  let queueBatch = false;
   let eventBatch = false;
   let runStatusWait = false;
   try {
@@ -227,12 +228,14 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
       active?: boolean;
       inBandFence?: boolean;
       eventFeed?: boolean;
+      queueBatch?: boolean;
       eventBatch?: boolean;
       runStatusWait?: boolean;
     } | null>(transport, '/v1/index/hooks/start-capability', [], { idempotent: true });
     active = capability?.active === true;
     inBandFence = capability?.inBandFence === true;
     eventFeed = capability?.eventFeed === true;
+    queueBatch = capability?.queueBatch === true;
     eventBatch = capability?.eventBatch === true;
     runStatusWait = capability?.runStatusWait === true;
   } catch (error) {
@@ -251,6 +254,12 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
   }
   return createCelldWorld({
     ...config,
-    env: createRemoteEnv(transport, active, { inBandFence, eventFeed, eventBatch, runStatusWait }),
+    env: createRemoteEnv(transport, active, {
+      inBandFence,
+      eventFeed,
+      eventBatch,
+      queueBatch,
+      runStatusWait,
+    }),
   });
 }

@@ -10,6 +10,9 @@
  *   POST /v1/index/{domain}/{method}             — cohesive index operation
  *   GET  /v1/streams/{name}/chunks               — bounded binary long-poll read
  *   POST /v1/streams/{name}/chunks               — bounded binary batch append
+ *   POST /v1/queue/send                          — publish one native Queue message
+ *   POST /v1/queue/send-batch                    — publish up to MAX_QUEUE_BATCH_MESSAGES,
+ *                                                  one outcome per message
  *
  * Generic RPC bodies use the tagged JSON codec. Stream chunk bodies use the
  * compact binary stream protocol. Only whitelisted routes/methods dispatch.
@@ -46,23 +49,17 @@ import {
 import { validateEventFeedRequest } from '../event-feed-protocol.js';
 import { validateRunStatusWaitRequest } from '../run-status-wait-protocol.js';
 import { authenticate } from './auth.js';
-import { cellQueueClaim, runQueueClaim, type QueueClaimHandle } from './queue-claims.js';
 import { INDEX_OPERATIONS, type IndexOperation, validateIndexRequest } from './index-validation.js';
 import {
-  NATIVE_QUEUE_MAX_MESSAGE_BYTES,
-  QUEUE_PUBLICATION_LEASE_MS,
-  QUEUE_RESERVATION_GRACE_MS,
-  queueClaimName,
-  isInlineRunBody,
-  queueOrphanName,
-  queuePayloadObjectKey,
+  MAX_QUEUE_BATCH_MESSAGES,
   validateNativeQueueEnvelope,
   validateNativeQueueSendOptions,
-  type NativeQueueEnvelope,
+  type NativeQueueBatchSendResult,
   type QueuePayloadOrphan,
   type QueuePayloadRegistration,
   type RunQueueReservation,
 } from '../queue-protocol.js';
+import { publishQueueMessages, type QueueSendRequest } from './queue-send.js';
 import type { QueuePayloadStore } from './queue-payload-store.js';
 
 export const WORLD_NAME = 'world-celld';
@@ -126,6 +123,23 @@ export interface QueueRunStub {
     expiresAt: number;
     publicationPending?: boolean;
   }): Promise<RunQueueReservation>;
+  reserveRunQueueMessages(
+    params: Array<{
+      claimName: string;
+      messageId: string;
+      expiresAt: number;
+      publicationPending?: boolean;
+    }>,
+  ): Promise<RunQueueReservation[]>;
+  confirmRunQueueMessagePublications(
+    params: Array<{ claimName: string; messageId: string; expiresAt: number }>,
+  ): Promise<void>;
+  registerQueuePayloads(
+    registrations: QueuePayloadRegistration[],
+  ): Promise<Array<{ ok: true } | { ok: false; message: string }>>;
+  finalizeQueuePayloads(
+    messageIds: string[],
+  ): Promise<Array<{ ok: true } | { ok: false; message: string }>>;
   confirmRunQueueMessagePublication(params: {
     claimName: string;
     messageId: string;
@@ -166,20 +180,13 @@ export interface WorkerEnv {
   WORKFLOW_RETENTION_BATCH_SIZE?: string | number;
 }
 
-/**
- * Per-isolate record of runs whose Queue idempotency claims stay in claim
- * cells (created before run-scoped claims) or live in the run cell. A run's
- * scope never changes, so the cache only saves the run-cell question.
- */
-const runClaimScopes = new Map<string, 'cell' | 'run'>();
-const MAX_REMEMBERED_RUN_CLAIM_SCOPES = 4096;
-
-function rememberRunClaimScope(runId: string, scope: 'cell' | 'run'): void {
-  if (runClaimScopes.has(runId)) return;
-  if (runClaimScopes.size >= MAX_REMEMBERED_RUN_CLAIM_SCOPES) {
-    runClaimScopes.delete(runClaimScopes.keys().next().value!);
+/** A send's envelope and options, checked before any cell is resolved. */
+function validateQueueSendRequest(envelope: unknown, options: unknown): QueueSendRequest {
+  const validated = validateNativeQueueEnvelope(envelope);
+  if (validated.body === undefined || validated.payloadKey !== undefined) {
+    throw new TypeError('queue send requires an inline body');
   }
-  runClaimScopes.set(runId, scope);
+  return { envelope: validated, options: validateNativeQueueSendOptions(options) };
 }
 
 function workflowIndex(env: WorkerEnv) {
@@ -456,181 +463,67 @@ export function createRouter(env: WorkerEnv) {
         if (!env.WORKFLOW_QUEUE) {
           return errorResponse(500, 'WorldMisconfigured', 'missing binding: WORKFLOW_QUEUE');
         }
-        let envelope: NativeQueueEnvelope;
-        let options;
+        let sendRequest: QueueSendRequest;
         try {
-          envelope = validateNativeQueueEnvelope(parsed[0]);
-          options = validateNativeQueueSendOptions(parsed[1]);
-          if (envelope.body === undefined || envelope.payloadKey !== undefined) {
-            throw new TypeError('queue send requires an inline body');
-          }
+          sendRequest = validateQueueSendRequest(parsed[0], parsed[1]);
         } catch (error) {
           return errorResponse(400, 'BadRequest', (error as Error).message);
         }
+        const [outcome] = await publishQueueMessages(env, [sendRequest]);
+        return outcome.ok
+          ? new Response(rpcStringify({ messageId: outcome.messageId }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })
+          : errorResponse(outcome.status, outcome.name, outcome.message);
+      }
 
-        let enqueueClaim: QueueClaimHandle | undefined;
-        try {
-          const namespace = env.WORKFLOW_DB;
-          const payloadStore = env.WORKFLOW_QUEUE_PAYLOADS;
-          // Small bodies without user data stay inline; the rest move to the
-          // fleet bucket so run retention can delete them.
-          const inlineRunBody = envelope.runId !== undefined && isInlineRunBody(envelope.body);
-          const payloadKey =
-            envelope.runId && !inlineRunBody
-              ? queuePayloadObjectKey(envelope.runId, envelope.messageId)
-              : undefined;
-          let brokerEnvelope: NativeQueueEnvelope = payloadKey
-            ? { ...envelope, payloadKey, body: undefined }
-            : envelope;
-          // Sized with the claim scope a run-scoped claim may add.
-          const sized = JSON.stringify({ ...brokerEnvelope, claimScope: 'run' });
-          if (new TextEncoder().encode(sized).byteLength > NATIVE_QUEUE_MAX_MESSAGE_BYTES) {
-            return errorResponse(
-              413,
-              'PayloadTooLarge',
-              `native queue envelope exceeds ${NATIVE_QUEUE_MAX_MESSAGE_BYTES} bytes`,
-            );
-          }
-
-          const now = Date.now();
-          const reservationExpiresAt =
-            Math.max(now, envelope.notBefore ?? now) + QUEUE_RESERVATION_GRACE_MS;
-          const run = envelope.runId
-            ? (namespace.get(namespace.idFromName(envelope.runId)) as QueueRunStub)
-            : undefined;
-          let admission: Promise<{ ok: true } | { ok: false; message: string }> | undefined;
-          if (envelope.idempotencyKey) {
-            const claimName = queueClaimName(envelope.queueName, envelope.idempotencyKey);
-            // A keyed run-bearing message asks its run cell first unless this
-            // isolate already knows the run keeps claims in claim cells. The
-            // run cell reserves in the same call when the run is run-scoped.
-            let scope = run && envelope.runId ? runClaimScopes.get(envelope.runId) : 'cell';
-            let reservation:
-              | { admitted: boolean; messageId: string; publicationPending?: true }
-              | undefined;
-            if (run && envelope.runId && scope !== 'cell') {
-              enqueueClaim = runQueueClaim(run, claimName);
-              const reserved = await run.reserveRunQueueMessage({
-                claimName,
-                messageId: envelope.messageId,
-                expiresAt: now + QUEUE_PUBLICATION_LEASE_MS,
-                publicationPending: true,
-              });
-              if (!reserved.ok) return errorResponse(410, 'RunExpiredError', reserved.message);
-              scope = reserved.scope;
-              rememberRunClaimScope(envelope.runId, reserved.scope);
-              if (reserved.scope === 'run') {
-                reservation = reserved;
-                brokerEnvelope = { ...brokerEnvelope, claimScope: 'run' };
-              }
-            } else if (inlineRunBody && run) {
-              // The read-only expiry check overlaps the claim-cell reservation.
-              admission = run.getQueueAdmission();
-              admission.catch(() => undefined);
-            }
-            if (!reservation) {
-              const cell = namespace.get(namespace.idFromName(claimName)) as QueueRunStub;
-              enqueueClaim = cellQueueClaim(cell);
-              reservation = await cell.reserveQueueMessage({
-                messageId: envelope.messageId,
-                expiresAt: now + QUEUE_PUBLICATION_LEASE_MS,
-                publicationPending: true,
-              });
-            }
-            if (!reservation.admitted) {
-              if (reservation.publicationPending) {
-                return errorResponse(
-                  503,
-                  'QueuePublicationPending',
-                  'the reserved Queue message has not been confirmed by the broker; retry publication',
-                );
-              }
-              return new Response(rpcStringify({ messageId: reservation.messageId }), {
-                status: 200,
-                headers: { 'content-type': 'application/json' },
-              });
-            }
-          } else if (inlineRunBody && run) {
-            admission = run.getQueueAdmission();
-          }
-          const encoded = JSON.stringify(brokerEnvelope);
-
-          if (admission) {
-            const admitted = await admission;
-            if (!admitted.ok) {
-              await enqueueClaim?.complete(envelope.messageId);
-              return errorResponse(410, 'RunExpiredError', admitted.message);
-            }
-          }
-
-          if (run && envelope.runId && payloadKey) {
-            if (!payloadStore) {
-              await enqueueClaim?.abandonReservation(envelope.messageId);
-              return errorResponse(
-                500,
-                'WorldMisconfigured',
-                'missing binding: WORKFLOW_QUEUE_PAYLOADS',
-              );
-            }
-            const orphanExpiresAt = reservationExpiresAt;
-            const registered = await run.registerQueuePayload({
-              messageId: envelope.messageId,
-              key: payloadKey,
-              orphanExpiresAt,
-            });
-            if (!registered.ok) {
-              await enqueueClaim?.complete(envelope.messageId);
-              return errorResponse(410, 'RunExpiredError', registered.message);
-            }
-            const orphan = namespace.get(
-              namespace.idFromName(queueOrphanName(envelope.messageId)),
-            ) as QueueRunStub;
-            try {
-              await orphan.scheduleQueuePayloadOrphan({
-                messageId: envelope.messageId,
-                runId: envelope.runId,
-                key: payloadKey,
-                expiresAt: orphanExpiresAt,
-              });
-            } catch (error) {
-              await run.unregisterQueuePayload(envelope.messageId);
-              throw error;
-            }
-            await payloadStore.write(payloadKey, envelope.body, {
-              runId: envelope.runId,
-              messageId: envelope.messageId,
-            });
-            const finalized = await run.finalizeQueuePayload(envelope.messageId);
-            if (!finalized.ok) {
-              await payloadStore.delete(payloadKey);
-              await run.unregisterQueuePayload(envelope.messageId);
-              await orphan.cancelQueuePayloadOrphan(envelope.messageId);
-              await enqueueClaim?.complete(envelope.messageId);
-              return errorResponse(410, 'RunExpiredError', finalized.message);
-            }
-          }
-          await env.WORKFLOW_QUEUE.send(encoded, {
-            contentType: 'text',
-            ...options,
-          });
-          await enqueueClaim?.confirmPublication(envelope.messageId, reservationExpiresAt);
-          return new Response(rpcStringify({ messageId: envelope.messageId }), {
-            status: 200,
-            headers: { 'content-type': 'application/json' },
-          });
-        } catch (error) {
-          // A failed publication must not make the next caller's retry look
-          // successful solely because it finds this message's reservation.
-          // Preserve staged payloads: the broker may have accepted the message
-          // before its response failed, and orphan cleanup owns those bytes.
-          try {
-            await enqueueClaim?.abandonReservation(envelope.messageId);
-          } catch (cleanupError) {
-            console.error('world-celld could not abandon a failed Queue reservation', cleanupError);
-          }
-          const err = error as { name?: string; message?: string };
-          return errorResponse(500, err.name ?? 'Error', err.message ?? String(error));
+      if (parts[2] === 'send-batch') {
+        const entries = parsed[0];
+        if (
+          parsed.length !== 1 ||
+          !Array.isArray(entries) ||
+          entries.length === 0 ||
+          entries.length > MAX_QUEUE_BATCH_MESSAGES
+        ) {
+          return errorResponse(
+            400,
+            'BadRequest',
+            `queue send-batch expects one array of 1 to ${MAX_QUEUE_BATCH_MESSAGES} messages`,
+          );
         }
+        if (!env.WORKFLOW_QUEUE) {
+          return errorResponse(500, 'WorldMisconfigured', 'missing binding: WORKFLOW_QUEUE');
+        }
+        // A malformed entry is that entry's 400; the rest are still published.
+        const results: Array<NativeQueueBatchSendResult | undefined> = [];
+        const requests: QueueSendRequest[] = [];
+        const positions: number[] = [];
+        for (const [index, entry] of entries.entries()) {
+          try {
+            if (entry === null || typeof entry !== 'object') {
+              throw new TypeError('queue batch entry must be an object');
+            }
+            const { envelope, options } = entry as { envelope?: unknown; options?: unknown };
+            requests.push(validateQueueSendRequest(envelope, options));
+            positions.push(index);
+            results.push(undefined);
+          } catch (error) {
+            results.push({
+              error: { status: 400, name: 'BadRequest', message: (error as Error).message },
+            });
+          }
+        }
+        const outcomes = requests.length > 0 ? await publishQueueMessages(env, requests) : [];
+        for (const [position, outcome] of outcomes.entries()) {
+          results[positions[position]] = outcome.ok
+            ? { messageId: outcome.messageId }
+            : { error: { status: outcome.status, name: outcome.name, message: outcome.message } };
+        }
+        return new Response(rpcStringify(results), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
       }
 
       return errorResponse(404, 'NotFound', `unknown queue operation: ${parts[2]}`);
@@ -727,6 +620,8 @@ export function createRouter(env: WorkerEnv) {
               inBandFence: Boolean(env.WORKFLOW_DB),
               // Run cells serve `waitForEvents`, the live event feed.
               eventFeed: Boolean(env.WORKFLOW_DB),
+              // `/v1/queue/send-batch` publishes several messages per request.
+              queueBatch: Boolean(env.WORKFLOW_DB && env.WORKFLOW_QUEUE),
               // Run cells serve `applyEventBatch` (`events.createBatch`).
               eventBatch: Boolean(env.WORKFLOW_DB),
               // Run cells serve `waitForTerminalRun` (runs.waitForTerminalStatus).
