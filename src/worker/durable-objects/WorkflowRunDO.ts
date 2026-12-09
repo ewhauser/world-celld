@@ -269,6 +269,95 @@ function validRunQueueClaimName(claimName: unknown): claimName is string {
   return typeof claimName === 'string' && claimName.startsWith('claim:');
 }
 
+interface RunQueueReservationRequest {
+  claimName: string;
+  messageId: string;
+  expiresAt: number;
+  publicationPending?: boolean;
+}
+
+interface RunQueuePublicationConfirmation {
+  claimName: string;
+  messageId: string;
+  expiresAt: number;
+}
+
+function assertRunQueueReservationRequest(params: RunQueueReservationRequest): void {
+  if (
+    !validRunQueueClaimName(params?.claimName) ||
+    typeof params.messageId !== 'string' ||
+    params.messageId.length === 0 ||
+    !isNonNegativeSafeInteger(params.expiresAt) ||
+    (params.publicationPending !== undefined && typeof params.publicationPending !== 'boolean')
+  ) {
+    throw new TypeError('world-celld run queue reservation is invalid');
+  }
+}
+
+function assertRunQueuePublicationConfirmation(params: RunQueuePublicationConfirmation): void {
+  if (
+    !validRunQueueClaimName(params?.claimName) ||
+    typeof params.messageId !== 'string' ||
+    params.messageId.length === 0 ||
+    !isNonNegativeSafeInteger(params.expiresAt)
+  ) {
+    throw new TypeError('world-celld run queue publication confirmation is invalid');
+  }
+}
+
+/** Confirms one reservation in `txn`; returns the stored state when it changed. */
+async function confirmRunQueuePublicationIn(
+  txn: DurableObjectTransaction,
+  key: string,
+  params: RunQueuePublicationConfirmation,
+  state: RunQueueClaimState | undefined,
+): Promise<RunQueueClaimState | undefined> {
+  if (state?.reservation?.messageId !== params.messageId) return undefined;
+  const next: RunQueueClaimState = {
+    ...state,
+    reservation: {
+      messageId: params.messageId,
+      expiresAt: Math.max(state.reservation.expiresAt, params.expiresAt),
+    },
+  };
+  await txn.put<RunQueueClaimState>(key, next);
+  return next;
+}
+
+function assertQueuePayloadRegistration(registration: QueuePayloadRegistration): void {
+  if (
+    !registration ||
+    typeof registration.messageId !== 'string' ||
+    registration.messageId.length === 0 ||
+    typeof registration.key !== 'string' ||
+    registration.key.length === 0 ||
+    !isNonNegativeSafeInteger(registration.orphanExpiresAt)
+  ) {
+    throw new TypeError('world-celld queue payload registration is invalid');
+  }
+}
+
+function assertQueuePayloadMessageId(messageId: string): void {
+  if (typeof messageId !== 'string' || messageId.length === 0) {
+    throw new TypeError('world-celld queue payload messageId must be a non-empty string');
+  }
+}
+
+function queuePayloadExpired(tombstone: RunTombstone): { ok: false; message: string } {
+  return {
+    ok: false,
+    message: `Workflow run "${tombstone.runId}" expired at ${tombstone.expiredAt.toISOString()}`,
+  };
+}
+
+function queuePayloadFinalization(
+  registration: QueuePayloadRegistration | undefined,
+): { ok: true } | { ok: false; message: string } {
+  return registration
+    ? { ok: true }
+    : { ok: false, message: 'workflow queue payload registration was removed before publication' };
+}
+
 function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
 }
@@ -1661,89 +1750,112 @@ export class WorkflowRunDO extends DurableObject {
    * for a run-scoped claim. Replaces a separate claim cell's reservation plus
    * the run expiry check.
    */
-  async reserveRunQueueMessage(params: {
-    claimName: string;
-    messageId: string;
-    expiresAt: number;
-    publicationPending?: boolean;
-  }): Promise<RunQueueReservation> {
-    if (
-      !validRunQueueClaimName(params?.claimName) ||
-      typeof params.messageId !== 'string' ||
-      params.messageId.length === 0 ||
-      !isNonNegativeSafeInteger(params.expiresAt) ||
-      (params.publicationPending !== undefined && typeof params.publicationPending !== 'boolean')
-    ) {
-      throw new TypeError('world-celld run queue reservation is invalid');
+  async reserveRunQueueMessage(params: RunQueueReservationRequest): Promise<RunQueueReservation> {
+    assertRunQueueReservationRequest(params);
+    return (await this.reserveRunQueueMessagesInTransaction([params]))[0];
+  }
+
+  /**
+   * {@link reserveRunQueueMessage} for several claims of this run in one
+   * transaction (a batched Queue send), answered in request order. Each
+   * reservation sees the ones before it, exactly as consecutive single calls
+   * would.
+   */
+  async reserveRunQueueMessages(
+    requests: RunQueueReservationRequest[],
+  ): Promise<RunQueueReservation[]> {
+    if (!Array.isArray(requests)) {
+      throw new TypeError('world-celld run queue reservations must be an array');
     }
+    for (const params of requests) assertRunQueueReservationRequest(params);
+    return requests.length === 0 ? [] : await this.reserveRunQueueMessagesInTransaction(requests);
+  }
+
+  private async reserveRunQueueMessagesInTransaction(
+    requests: RunQueueReservationRequest[],
+  ): Promise<RunQueueReservation[]> {
     return await this.ctx.storage.transaction(async (txn) => {
-      const key = runQueueClaimKey(params.claimName);
+      const keys = requests.map((params) => runQueueClaimKey(params.claimName));
       const values = await txn.get<RunTombstone | CleanupRecord | RunQueueClaimState | string>([
         TOMBSTONE_KEY,
         CLEANUP_RECORD_KEY,
         RUN_QUEUE_CLAIM_SCOPE_KEY,
-        key,
+        ...keys,
       ]);
       const tombstone = this.tombstoneFrom(values as Map<string, RunTombstone | CleanupRecord>);
       if (tombstone) {
-        return {
-          ok: false,
-          message: `Workflow run "${tombstone.runId}" expired at ${tombstone.expiredAt.toISOString()}`,
-        };
+        const message = `Workflow run "${tombstone.runId}" expired at ${tombstone.expiredAt.toISOString()}`;
+        return requests.map(() => ({ ok: false as const, message }));
       }
       // A run created before run-scoped claims keeps its claims in claim cells.
-      if (values.get(RUN_QUEUE_CLAIM_SCOPE_KEY) !== 'run') return { ok: true, scope: 'cell' };
-      const state = (values.get(key) as RunQueueClaimState | undefined) ?? {};
-      const existing = state.reservation;
-      if (
-        existing &&
-        existing.expiresAt > this.now() &&
-        (existing.messageId !== params.messageId || params.publicationPending)
-      ) {
-        return {
-          ok: true,
-          scope: 'run',
-          admitted: false,
-          messageId: existing.messageId,
-          ...(existing.publicationPending ? { publicationPending: true as const } : {}),
-        };
+      if (values.get(RUN_QUEUE_CLAIM_SCOPE_KEY) !== 'run') {
+        return requests.map(() => ({ ok: true as const, scope: 'cell' as const }));
       }
-      await txn.put<RunQueueClaimState>(key, {
-        ...state,
-        reservation: {
-          messageId: params.messageId,
-          expiresAt: Math.max(existing?.expiresAt ?? 0, params.expiresAt),
-          ...(params.publicationPending ? { publicationPending: true as const } : {}),
-        },
-      });
-      return { ok: true, scope: 'run', admitted: true, messageId: params.messageId };
+      const results: RunQueueReservation[] = [];
+      for (const [index, params] of requests.entries()) {
+        const key = keys[index];
+        const state = (values.get(key) as RunQueueClaimState | undefined) ?? {};
+        const existing = state.reservation;
+        if (
+          existing &&
+          existing.expiresAt > this.now() &&
+          (existing.messageId !== params.messageId || params.publicationPending)
+        ) {
+          results.push({
+            ok: true,
+            scope: 'run',
+            admitted: false,
+            messageId: existing.messageId,
+            ...(existing.publicationPending ? { publicationPending: true as const } : {}),
+          });
+          continue;
+        }
+        const next: RunQueueClaimState = {
+          ...state,
+          reservation: {
+            messageId: params.messageId,
+            expiresAt: Math.max(existing?.expiresAt ?? 0, params.expiresAt),
+            ...(params.publicationPending ? { publicationPending: true as const } : {}),
+          },
+        };
+        await txn.put<RunQueueClaimState>(key, next);
+        // A later request for the same claim sees this reservation.
+        values.set(key, next);
+        results.push({ ok: true, scope: 'run', admitted: true, messageId: params.messageId });
+      }
+      return results;
     });
   }
 
-  async confirmRunQueueMessagePublication(params: {
-    claimName: string;
-    messageId: string;
-    expiresAt: number;
-  }): Promise<void> {
-    if (
-      !validRunQueueClaimName(params?.claimName) ||
-      typeof params.messageId !== 'string' ||
-      params.messageId.length === 0 ||
-      !isNonNegativeSafeInteger(params.expiresAt)
-    ) {
-      throw new TypeError('world-celld run queue publication confirmation is invalid');
-    }
+  async confirmRunQueueMessagePublication(params: RunQueuePublicationConfirmation): Promise<void> {
+    assertRunQueuePublicationConfirmation(params);
     await this.ctx.storage.transaction(async (txn) => {
       const key = runQueueClaimKey(params.claimName);
-      const state = await txn.get<RunQueueClaimState>(key);
-      if (state?.reservation?.messageId !== params.messageId) return;
-      await txn.put<RunQueueClaimState>(key, {
-        ...state,
-        reservation: {
-          messageId: params.messageId,
-          expiresAt: Math.max(state.reservation.expiresAt, params.expiresAt),
-        },
-      });
+      await confirmRunQueuePublicationIn(txn, key, params, await txn.get<RunQueueClaimState>(key));
+    });
+  }
+
+  /** {@link confirmRunQueueMessagePublication} for several claims in one transaction. */
+  async confirmRunQueueMessagePublications(
+    requests: RunQueuePublicationConfirmation[],
+  ): Promise<void> {
+    if (!Array.isArray(requests)) {
+      throw new TypeError('world-celld run queue publication confirmations must be an array');
+    }
+    for (const params of requests) assertRunQueuePublicationConfirmation(params);
+    if (requests.length === 0) return;
+    await this.ctx.storage.transaction(async (txn) => {
+      const keys = requests.map((params) => runQueueClaimKey(params.claimName));
+      const states = await txn.get<RunQueueClaimState>(keys);
+      for (const [index, params] of requests.entries()) {
+        const next = await confirmRunQueuePublicationIn(
+          txn,
+          keys[index],
+          params,
+          states.get(keys[index]),
+        );
+        if (next) states.set(keys[index], next);
+      }
     });
   }
 
@@ -1907,52 +2019,70 @@ export class WorkflowRunDO extends DurableObject {
   async registerQueuePayload(
     registration: QueuePayloadRegistration,
   ): Promise<{ ok: true } | { ok: false; message: string }> {
-    if (
-      !registration ||
-      typeof registration.messageId !== 'string' ||
-      registration.messageId.length === 0 ||
-      typeof registration.key !== 'string' ||
-      registration.key.length === 0 ||
-      !isNonNegativeSafeInteger(registration.orphanExpiresAt)
-    ) {
-      throw new TypeError('world-celld queue payload registration is invalid');
+    assertQueuePayloadRegistration(registration);
+    return (await this.registerQueuePayloadsInTransaction([registration]))[0];
+  }
+
+  /**
+   * {@link registerQueuePayload} for several messages of this run in one
+   * transaction (a batched Queue send), answered in request order.
+   */
+  async registerQueuePayloads(
+    registrations: QueuePayloadRegistration[],
+  ): Promise<Array<{ ok: true } | { ok: false; message: string }>> {
+    if (!Array.isArray(registrations)) {
+      throw new TypeError('world-celld queue payload registrations must be an array');
     }
+    for (const registration of registrations) assertQueuePayloadRegistration(registration);
+    return registrations.length === 0
+      ? []
+      : await this.registerQueuePayloadsInTransaction(registrations);
+  }
+
+  private async registerQueuePayloadsInTransaction(
+    registrations: QueuePayloadRegistration[],
+  ): Promise<Array<{ ok: true } | { ok: false; message: string }>> {
     return await this.ctx.storage.transaction(async (txn) => {
       const { tombstone } = await this.retentionState(txn);
       if (tombstone) {
-        return {
-          ok: false,
-          message: `Workflow run "${tombstone.runId}" expired at ${tombstone.expiredAt.toISOString()}`,
-        };
+        const message = `Workflow run "${tombstone.runId}" expired at ${tombstone.expiredAt.toISOString()}`;
+        return registrations.map(() => ({ ok: false as const, message }));
       }
-      await txn.put(queuePayloadRegistryKey(registration.messageId), registration);
-      return { ok: true };
+      for (const registration of registrations) {
+        await txn.put(queuePayloadRegistryKey(registration.messageId), registration);
+      }
+      return registrations.map(() => ({ ok: true as const }));
     });
   }
 
   async finalizeQueuePayload(
     messageId: string,
   ): Promise<{ ok: true } | { ok: false; message: string }> {
-    if (typeof messageId !== 'string' || messageId.length === 0) {
-      throw new TypeError('world-celld queue payload messageId must be a non-empty string');
-    }
+    assertQueuePayloadMessageId(messageId);
     return await this.ctx.storage.transaction(async (txn) => {
       const { tombstone } = await this.retentionState(txn);
-      if (tombstone) {
-        return {
-          ok: false,
-          message: `Workflow run "${tombstone.runId}" expired at ${tombstone.expiredAt.toISOString()}`,
-        };
-      }
-      const registration = await txn.get<QueuePayloadRegistration>(
-        queuePayloadRegistryKey(messageId),
+      if (tombstone) return queuePayloadExpired(tombstone);
+      return queuePayloadFinalization(
+        await txn.get<QueuePayloadRegistration>(queuePayloadRegistryKey(messageId)),
       );
-      return registration
-        ? { ok: true }
-        : {
-            ok: false,
-            message: 'workflow queue payload registration was removed before publication',
-          };
+    });
+  }
+
+  /** {@link finalizeQueuePayload} for several messages in one transaction, in request order. */
+  async finalizeQueuePayloads(
+    messageIds: string[],
+  ): Promise<Array<{ ok: true } | { ok: false; message: string }>> {
+    if (!Array.isArray(messageIds)) {
+      throw new TypeError('world-celld queue payload messageIds must be an array');
+    }
+    for (const messageId of messageIds) assertQueuePayloadMessageId(messageId);
+    if (messageIds.length === 0) return [];
+    return await this.ctx.storage.transaction(async (txn) => {
+      const { tombstone } = await this.retentionState(txn);
+      if (tombstone) return messageIds.map(() => queuePayloadExpired(tombstone));
+      const keys = messageIds.map(queuePayloadRegistryKey);
+      const registrations = await txn.get<QueuePayloadRegistration>(keys);
+      return keys.map((key) => queuePayloadFinalization(registrations.get(key)));
     });
   }
 

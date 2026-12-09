@@ -22,6 +22,8 @@ import {
   parseQueueName,
   QueuePayloadSchema,
   type Queue,
+  type QueueBatchResult,
+  type QueueOptions,
   type QueuePayload,
   type ValidQueueName,
 } from '@workflow/world';
@@ -39,6 +41,9 @@ import {
   queueClaimName,
   type QueueSuspension,
   suspensionCountsAsAttempt,
+  MAX_QUEUE_BATCH_MESSAGES,
+  type NativeQueueBatchEntry,
+  type NativeQueueBatchSendResult,
   type NativeQueueEnvelope,
   type NativeQueueSendOptions,
   type NativeQueueSendResult,
@@ -124,6 +129,12 @@ export interface CelldQueueProducer {
     envelope: NativeQueueEnvelope,
     options?: NativeQueueSendOptions,
   ): Promise<NativeQueueSendResult>;
+  /**
+   * Publishes up to `MAX_QUEUE_BATCH_MESSAGES` envelopes in one request and
+   * answers one outcome per envelope, in order. Optional: without it,
+   * `queueBatch` sends each message on its own.
+   */
+  sendBatch?(entries: NativeQueueBatchEntry[]): Promise<NativeQueueBatchSendResult[]>;
 }
 
 export interface CelldQueueConfig {
@@ -394,6 +405,37 @@ function createTestPump(config: CelldQueueConfig) {
   };
 }
 
+interface PreparedMessage {
+  message: QueuePayload;
+  runId?: string;
+  targetBaseUrl: string;
+}
+
+/**
+ * Statuses the worker's send route answers for a message that republishing
+ * cannot help: malformed, too large, or its run expired. 503 (publication
+ * pending) and 5xx are worth another try.
+ */
+const PERMANENT_SEND_STATUSES = new Set([400, 404, 409, 410, 413, 422]);
+
+function hasPermanentStatus(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === 'number' && PERMANENT_SEND_STATUSES.has(status);
+}
+
+/** Preparation errors a later attempt may not repeat (a failed run lookup). */
+const retryablePreparationErrors = new WeakSet<object>();
+
+function batchFailure(error: unknown, retryable: boolean): QueueBatchResult {
+  const err = error as { name?: unknown; message?: unknown } | null;
+  const message =
+    err && typeof err.message === 'string'
+      ? err.message
+      : (JSON.stringify(error) ?? 'unknown error');
+  const name = err && typeof err.name === 'string' ? err.name : 'Error';
+  return { messageId: null, error: `${name}: ${message}`, retryable };
+}
+
 export function createQueue(config: CelldQueueConfig): Queue & { start(): Promise<void> } {
   const { env, deploymentId } = config;
   if (config.callbackSecret !== undefined && typeof config.callbackSecret !== 'string') {
@@ -408,19 +450,150 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
   const generateMessageId = monotonicFactory();
   // A run's deployment never changes, so a lookup is cached for its life.
   const runDeployments = new Map<string, string>();
+  // Concurrent lookups of one run (a batch's messages) share one request.
+  const runDeploymentLookups = new Map<string, Promise<string | undefined>>();
   async function storedRunDeploymentId(runId: string): Promise<string | undefined> {
     const cached = runDeployments.get(runId);
     if (cached !== undefined) return cached;
-    const resolved = await config.resolveRunDeploymentId?.(runId);
-    if (resolved !== undefined) {
-      if (runDeployments.size >= MAX_CACHED_RUN_DEPLOYMENTS) {
-        runDeployments.delete(runDeployments.keys().next().value!);
-      }
-      runDeployments.set(runId, resolved);
+    let lookup = runDeploymentLookups.get(runId);
+    if (!lookup) {
+      lookup = (async () => {
+        const resolved = await config.resolveRunDeploymentId?.(runId);
+        if (resolved !== undefined) {
+          if (runDeployments.size >= MAX_CACHED_RUN_DEPLOYMENTS) {
+            runDeployments.delete(runDeployments.keys().next().value!);
+          }
+          runDeployments.set(runId, resolved);
+        }
+        return resolved;
+      })();
+      runDeploymentLookups.set(runId, lookup);
+      const settled = lookup;
+      void settled.then(
+        () => runDeploymentLookups.delete(runId),
+        () => runDeploymentLookups.delete(runId),
+      );
     }
-    return resolved;
+    return await lookup;
   }
   const testPump = createTestPump({ ...config, callbackSecret });
+
+  /**
+   * Validates a message and resolves the deployment it goes to. Throws what
+   * `queue()` throws; a failure to look up a stored run's deployment is
+   * recorded as retryable for `queueBatch`.
+   */
+  async function prepareMessage(
+    message: QueuePayload,
+    opts: QueueOptions | undefined,
+  ): Promise<PreparedMessage> {
+    const parsedMessage = QueuePayloadSchema.safeParse(message);
+    if (!parsedMessage.success) {
+      throw new WorkflowWorldError('world-celld queue payload is invalid', { status: 422 });
+    }
+    if (
+      queueDelayDeadline(
+        Date.now(),
+        opts?.delaySeconds ?? 0,
+        0,
+        MAX_QUEUE_DERIVED_DEADLINE_HEADROOM_MS,
+      ) === null
+    ) {
+      throw new Error('world-celld queue delaySeconds lacks required delivery headroom');
+    }
+    const runId =
+      'runId' in parsedMessage.data && typeof parsedMessage.data.runId === 'string'
+        ? parsedMessage.data.runId
+        : undefined;
+    const targetIds = [
+      opts?.deploymentId,
+      'runInput' in parsedMessage.data ? parsedMessage.data.runInput?.deploymentId : undefined,
+      'runContext' in parsedMessage.data ? parsedMessage.data.runContext?.deploymentId : undefined,
+      'hookInput' in parsedMessage.data ? parsedMessage.data.hookInput?.deploymentId : undefined,
+    ].filter((id): id is string => typeof id === 'string');
+    if (targetIds.some((id) => id !== targetIds[0])) {
+      throw new Error('world-celld: queue deployment hints disagree');
+    }
+    // Without a hint, a run's message goes to the deployment the stored run
+    // is pinned to (the worker routes it the same way on delivery).
+    if (deploymentUrls && runId && targetIds.length === 0) {
+      let pinned: string | undefined;
+      try {
+        pinned = await storedRunDeploymentId(runId);
+      } catch (error) {
+        if (error !== null && typeof error === 'object') retryablePreparationErrors.add(error);
+        throw error;
+      }
+      if (pinned === undefined) {
+        throw new Error('world-celld: queued run has no deployment routing hint');
+      }
+      targetIds.push(pinned);
+    }
+    const targetId = targetIds[0] ?? deploymentId;
+    if (!deploymentUrls && opts?.deploymentId && targetId !== deploymentId) {
+      throw new Error(`world-celld: no callback URL configured for deployment ${targetId}`);
+    }
+    const targetBaseUrl = deploymentUrls
+      ? configuredDeploymentUrl(deploymentUrls, targetId)
+      : resolveBaseUrl(config).replace(/\/$/, '');
+    return { message: parsedMessage.data, runId, targetBaseUrl };
+  }
+
+  function enqueueTestMessage(
+    queueName: ValidQueueName,
+    prepared: PreparedMessage,
+    opts: QueueOptions | undefined,
+  ): { messageId: MessageId } {
+    // Dedup on idempotencyKey while a message with the same key is in
+    // flight — core re-enqueues every still-pending step on every replay
+    // with idempotencyKey = stepId and relies on queue-level dedup.
+    const existing = testPump.inflight(queueName, opts?.idempotencyKey);
+    if (existing) {
+      return { messageId: existing };
+    }
+    const messageId = MessageId.parse(`msg_${generateMessageId()}`);
+    testPump.push(
+      QUEUE_PATHNAME,
+      {
+        messageId,
+        queueName,
+        attempt: 1,
+        deliveryCount: 1,
+        message: prepared.message,
+        idempotencyKey: opts?.idempotencyKey,
+        targetBaseUrl: prepared.targetBaseUrl,
+      },
+      opts?.delaySeconds,
+    );
+    return { messageId };
+  }
+
+  function nativeEnvelope(
+    queueName: ValidQueueName,
+    { message, runId, targetBaseUrl }: PreparedMessage,
+    opts: QueueOptions | undefined,
+  ): NativeQueueEnvelope {
+    const notBefore =
+      opts?.delaySeconds && opts.delaySeconds > 0
+        ? (queueDelayDeadline(
+            Date.now(),
+            opts.delaySeconds,
+            0,
+            MAX_QUEUE_DERIVED_DEADLINE_HEADROOM_MS,
+          ) ?? undefined)
+        : undefined;
+    return {
+      version: 1,
+      messageId: MessageId.parse(`msg_${generateMessageId()}`),
+      queueName,
+      targetBaseUrl,
+      runId,
+      idempotencyKey: opts?.idempotencyKey,
+      body: stringify(message),
+      notBefore,
+      orchestratorGate: orchestratorGateMode(message, runId),
+    };
+  }
 
   return {
     // The runtime's own check ('loopback') needs a key shared through a local
@@ -433,106 +606,117 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
 
     async queue(queueName, message, opts) {
       parseQueueName(queueName);
-      const parsedMessage = QueuePayloadSchema.safeParse(message);
-      if (!parsedMessage.success) {
-        throw new WorkflowWorldError('world-celld queue payload is invalid', { status: 422 });
-      }
-      if (
-        queueDelayDeadline(
-          Date.now(),
-          opts?.delaySeconds ?? 0,
-          0,
-          MAX_QUEUE_DERIVED_DEADLINE_HEADROOM_MS,
-        ) === null
-      ) {
-        throw new Error('world-celld queue delaySeconds lacks required delivery headroom');
-      }
-      const runId =
-        'runId' in parsedMessage.data && typeof parsedMessage.data.runId === 'string'
-          ? parsedMessage.data.runId
-          : undefined;
-      const targetIds = [
-        opts?.deploymentId,
-        'runInput' in parsedMessage.data ? parsedMessage.data.runInput?.deploymentId : undefined,
-        'runContext' in parsedMessage.data
-          ? parsedMessage.data.runContext?.deploymentId
-          : undefined,
-        'hookInput' in parsedMessage.data ? parsedMessage.data.hookInput?.deploymentId : undefined,
-      ].filter((id): id is string => typeof id === 'string');
-      if (targetIds.some((id) => id !== targetIds[0])) {
-        throw new Error('world-celld: queue deployment hints disagree');
-      }
-      // Without a hint, a run's message goes to the deployment the stored run
-      // is pinned to (the worker routes it the same way on delivery).
-      if (deploymentUrls && runId && targetIds.length === 0) {
-        const pinned = await storedRunDeploymentId(runId);
-        if (pinned === undefined) {
-          throw new Error('world-celld: queued run has no deployment routing hint');
-        }
-        targetIds.push(pinned);
-      }
-      const targetId = targetIds[0] ?? deploymentId;
-      if (!deploymentUrls && opts?.deploymentId && targetId !== deploymentId) {
-        throw new Error(`world-celld: no callback URL configured for deployment ${targetId}`);
-      }
-      const targetBaseUrl = deploymentUrls
-        ? configuredDeploymentUrl(deploymentUrls, targetId)
-        : resolveBaseUrl(config).replace(/\/$/, '');
-
-      if (isTestMode()) {
-        // Dedup on idempotencyKey while a message with the same key is in
-        // flight — core re-enqueues every still-pending step on every replay
-        // with idempotencyKey = stepId and relies on queue-level dedup.
-        const existing = testPump.inflight(queueName, opts?.idempotencyKey);
-        if (existing) {
-          return { messageId: existing };
-        }
-        const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-        testPump.push(
-          QUEUE_PATHNAME,
-          {
-            messageId,
-            queueName,
-            attempt: 1,
-            deliveryCount: 1,
-            message: parsedMessage.data,
-            idempotencyKey: opts?.idempotencyKey,
-            targetBaseUrl,
-          },
-          opts?.delaySeconds,
-        );
-        return { messageId };
-      }
-
+      const prepared = await prepareMessage(message, opts);
+      if (isTestMode()) return enqueueTestMessage(queueName, prepared, opts);
       // Production: publish through celld's native Queue. The worker-side send
       // route moves run-bearing payload bytes into object storage before it publishes this
       // envelope, so only a bounded pointer reaches the broker.
-      const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-      const body = stringify(parsedMessage.data);
-      const notBefore =
-        opts?.delaySeconds && opts.delaySeconds > 0
-          ? (queueDelayDeadline(
-              Date.now(),
-              opts.delaySeconds,
-              0,
-              MAX_QUEUE_DERIVED_DEADLINE_HEADROOM_MS,
-            ) ?? undefined)
-          : undefined;
-      const envelope: NativeQueueEnvelope = {
-        version: 1,
-        messageId,
-        queueName,
-        targetBaseUrl,
-        runId,
-        idempotencyKey: opts?.idempotencyKey,
-        body,
-        notBefore,
-        orchestratorGate: orchestratorGateMode(parsedMessage.data, runId),
-      };
+      const envelope = nativeEnvelope(queueName, prepared, opts);
       const published = await env.WORKFLOW_QUEUE.send(envelope, {
-        delaySeconds: nativeQueueDelaySeconds(notBefore, Date.now()),
+        delaySeconds: nativeQueueDelaySeconds(envelope.notBefore, Date.now()),
       });
       return { messageId: MessageId.parse(published.messageId) };
+    },
+
+    async queueBatch(queueName, messages) {
+      parseQueueName(queueName);
+      // Holds are never batched: `experimental_hold` is ignored, as `queue()`
+      // ignores it. Each message is prepared exactly as `queue()` prepares it.
+      const results: Array<QueueBatchResult | undefined> = Array.from(messages, () => undefined);
+      const ready: Array<{ index: number; prepared: PreparedMessage; opts?: QueueOptions }> = [];
+      await Promise.all(
+        messages.map(async ({ message, opts }, index) => {
+          try {
+            ready.push({ index, prepared: await prepareMessage(message, opts), opts });
+          } catch (error) {
+            results[index] = batchFailure(error, retryablePreparationErrors.has(error as object));
+          }
+        }),
+      );
+      ready.sort((a, b) => a.index - b.index);
+
+      if (isTestMode()) {
+        for (const { index, prepared, opts } of ready) {
+          try {
+            results[index] = enqueueTestMessage(queueName, prepared, opts);
+          } catch (error) {
+            results[index] = batchFailure(error, false);
+          }
+        }
+        return results as QueueBatchResult[];
+      }
+
+      const producer = env.WORKFLOW_QUEUE;
+      const entries = ready.map(({ prepared, opts }) => {
+        const envelope = nativeEnvelope(queueName, prepared, opts);
+        return {
+          envelope,
+          options: { delaySeconds: nativeQueueDelaySeconds(envelope.notBefore, Date.now()) },
+        };
+      });
+      const sendEach = (chunk: typeof entries, offset: number) =>
+        Promise.all(
+          chunk.map(async ({ envelope, options }, position) => {
+            const { index } = ready[offset + position];
+            try {
+              const published = await producer.send(envelope, options);
+              results[index] = { messageId: MessageId.parse(published.messageId) };
+            } catch (error) {
+              results[index] = batchFailure(error, !hasPermanentStatus(error));
+            }
+          }),
+        );
+      const sendBatch = producer.sendBatch?.bind(producer);
+      const chunks: Array<Promise<unknown>> = [];
+      for (let offset = 0; offset < entries.length; offset += MAX_QUEUE_BATCH_MESSAGES) {
+        const chunk = entries.slice(offset, offset + MAX_QUEUE_BATCH_MESSAGES);
+        if (!sendBatch) {
+          chunks.push(sendEach(chunk, offset));
+          continue;
+        }
+        chunks.push(
+          (async () => {
+            let answered: NativeQueueBatchSendResult[];
+            try {
+              answered = await sendBatch(chunk);
+            } catch (error) {
+              // A worker that lost the route since it was probed: one by one.
+              if ((error as { status?: unknown }).status === 404) {
+                await sendEach(chunk, offset);
+                return;
+              }
+              // No outcome is known for any message of this request.
+              for (let position = 0; position < chunk.length; position++) {
+                results[ready[offset + position].index] = batchFailure(
+                  error,
+                  !hasPermanentStatus(error),
+                );
+              }
+              return;
+            }
+            for (let position = 0; position < chunk.length; position++) {
+              const outcome = answered[position];
+              const { index } = ready[offset + position];
+              if (outcome && 'messageId' in outcome) {
+                results[index] = { messageId: MessageId.parse(outcome.messageId) };
+              } else {
+                const error = outcome?.error ?? {
+                  status: 502,
+                  name: 'QueueBatchError',
+                  message: `queue send-batch answered ${answered.length} of ${chunk.length} messages`,
+                };
+                results[index] = {
+                  messageId: null,
+                  error: `${error.name}: ${error.message}`,
+                  retryable: !PERMANENT_SEND_STATUSES.has(error.status),
+                };
+              }
+            }
+          })(),
+        );
+      }
+      await Promise.all(chunks);
+      return results as QueueBatchResult[];
     },
 
     createQueueHandler(queueNamePrefix, handler) {
