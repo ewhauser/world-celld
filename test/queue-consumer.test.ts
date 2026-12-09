@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MAX_QUEUE_SUSPENSIONS, type NativeQueueEnvelope } from '../src/queue-protocol.js';
+import {
+  MAX_QUEUE_SUSPENSIONS,
+  UNAUTHORIZED_QUEUE_DELIVERY,
+  type NativeQueueEnvelope,
+} from '../src/queue-protocol.js';
 import type { QueueDeliveryResult } from '../src/worker/queue-delivery.js';
 import queueConsumer, { type QueueConsumerEnv } from '../src/worker/queue-consumer.js';
 
@@ -42,11 +46,12 @@ describe('celld native Queue RPC consumer', () => {
     vi.restoreAllMocks();
   });
 
-  it('falls back to WORLD_SECRET when the primary refuses QUEUE_DELIVERY_SECRET', async () => {
+  it('falls back to WORLD_SECRET when the primary refuses QUEUE_DELIVERY_SECRET, warning once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const env = { ...consumerEnv(), QUEUE_DELIVERY_SECRET: 'delivery-secret' };
     env.WORLD_SERVICE.deliver.mockImplementation(async (secret) => {
       // A primary worker that predates QUEUE_DELIVERY_SECRET.
-      if (secret !== 'queue-secret') throw new Error('Unauthorized Queue delivery');
+      if (secret !== 'queue-secret') throw new Error(UNAUTHORIZED_QUEUE_DELIVERY);
       return { kind: 'complete' };
     });
     const message = nativeMessage();
@@ -56,6 +61,19 @@ describe('celld native Queue RPC consumer', () => {
       'queue-secret',
     ]);
     expect(message.ack).toHaveBeenCalledOnce();
+    await queueConsumer.queue({ messages: [nativeMessage()] }, env);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(String(warn.mock.calls[0][0])).toMatch(/refused QUEUE_DELIVERY_SECRET/);
+  });
+
+  it('logs a refused credential as a refusal, not as an unreachable service', async () => {
+    const error = vi.mocked(console.error);
+    const env = consumerEnv();
+    env.WORLD_SERVICE.deliver.mockRejectedValue(new Error(UNAUTHORIZED_QUEUE_DELIVERY));
+    const message = nativeMessage();
+    await queueConsumer.queue({ messages: [message] }, env);
+    expect(message.retry).toHaveBeenCalledOnce();
+    expect(String(error.mock.calls.at(-1)?.[0])).toMatch(/refused its credential/);
   });
 
   it('does not retry another credential after a failure that is not a refusal', async () => {

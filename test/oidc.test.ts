@@ -211,9 +211,12 @@ describe('OIDC verifier', () => {
     expect(Date.now() - started).toBeLessThan(1_000);
     expect(fetchStub).toHaveBeenCalledTimes(2);
     expect(waitUntil).toHaveBeenCalledOnce();
-    // Later requests share the refresh in flight instead of starting more.
-    await expect(verify(await token())).resolves.toBe(true);
+    // Later requests leave the refresh in flight alone: no new fetch, and
+    // only the request that started it keeps it alive.
+    const laterWaitUntil = vi.fn<(promise: Promise<unknown>) => void>();
+    await expect(verify(await token(), { waitUntil: laterWaitUntil })).resolves.toBe(true);
     expect(fetchStub).toHaveBeenCalledTimes(2);
+    expect(laterWaitUntil).not.toHaveBeenCalled();
   });
 
   it('picks up a rotated key, refetching for unknown kids at most once per cooldown', async () => {

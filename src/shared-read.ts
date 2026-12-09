@@ -6,9 +6,10 @@
 /**
  * Single-flight for an async read that callers in different requests may
  * share. In a Workers runtime, I/O started by one request is cancelled when
- * that request ends, and a promise waiting on it may then never settle. So a
- * caller waits at most `deadlineMs` (from the read's start) on a read, and a
- * read older than that is abandoned and replaced by the next caller's.
+ * that request ends, and a promise waiting on it may then never settle. So
+ * each caller waits at most `deadlineMs` from when it asks, and a read older
+ * than `deadlineMs` is not joined: the next caller starts a new one. A read
+ * that takes longer than `deadlineMs` therefore never succeeds.
  */
 export function createSharedRead<T>(
   read: () => Promise<T>,
@@ -27,7 +28,7 @@ export function createSharedRead<T>(
         });
       pending = { promise, startedAt: now, id };
     }
-    return withinDeadline(pending.promise, deadlineMs - (now - pending.startedAt), what);
+    return withinDeadline(pending.promise, deadlineMs, what);
   };
 }
 

@@ -13,6 +13,7 @@ import {
   QUEUE_CLAIM_STALE_MS,
   nativeQueueDelaySeconds,
   priorDeliveries,
+  UNAUTHORIZED_QUEUE_DELIVERY,
   validateNativeQueueEnvelope,
   type NativeQueueEnvelope,
 } from '../queue-protocol.js';
@@ -50,8 +51,12 @@ export interface QueueConsumerEnv {
   QUEUE_DELIVERY_SECRET?: string;
 }
 
-/** The primary worker's refusal (queue-delivery.ts UNAUTHORIZED_QUEUE_DELIVERY). */
-const UNAUTHORIZED_QUEUE_DELIVERY = 'Unauthorized Queue delivery';
+function isRefusal(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(UNAUTHORIZED_QUEUE_DELIVERY);
+}
+
+/** Warned once per isolate: the fallback works, but costs a second RPC per delivery. */
+let warnedFallback = false;
 
 async function deliverWithFallback(
   env: QueueConsumerEnv,
@@ -64,8 +69,15 @@ async function deliverWithFallback(
     try {
       return await env.WORLD_SERVICE.deliver(credentials[index], envelope, attempt, deliveryCount);
     } catch (error) {
-      const refused = error instanceof Error && error.message.includes(UNAUTHORIZED_QUEUE_DELIVERY);
-      if (!refused || index + 1 >= credentials.length) throw error;
+      if (!isRefusal(error) || index + 1 >= credentials.length) throw error;
+      if (!warnedFallback) {
+        warnedFallback = true;
+        console.warn(
+          'world-celld Queue consumer: the world service refused QUEUE_DELIVERY_SECRET; ' +
+            'delivering with WORLD_SECRET. Expected only while the workers are redeployed; ' +
+            'otherwise check that both configs carry the same QUEUE_DELIVERY_SECRET.',
+        );
+      }
     }
   }
 }
@@ -133,7 +145,14 @@ async function consume(message: NativeQueueMessage, env: QueueConsumerEnv): Prom
   try {
     response = await deliverWithFallback(env, credentials, envelope, attempt, deliveryCount);
   } catch (error) {
-    console.error('world-celld Queue consumer could not reach the world service', error);
+    if (isRefusal(error)) {
+      console.error(
+        'world-celld Queue consumer: the world service refused its credential ' +
+          '(QUEUE_DELIVERY_SECRET / WORLD_SECRET must match the primary worker)',
+      );
+    } else {
+      console.error('world-celld Queue consumer could not reach the world service', error);
+    }
     message.retry({ delaySeconds: backoffSeconds(attempt) });
     return;
   }

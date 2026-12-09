@@ -344,7 +344,7 @@ sent to one app cannot be replayed to another.
   `getToken: () => Promise<string>` for any other platform's workload
   identity (a metadata server, SPIFFE, CI OIDC). With a token source, the app
   needs no `CELLD_WORLD_SECRET` and sends no secret; `getToken` takes
-  precedence over `tokenFile`. `createWorld` reads the token before it
+  precedence over `tokenFile`, and must return within 10 seconds. `createWorld` reads the token before it
   starts, and fails if it cannot. A token that carries the callback audience
   is refused at once, not only when the previous token expires.
 - On the primary worker, set `vars.WORLD_OIDC_ISSUER`,

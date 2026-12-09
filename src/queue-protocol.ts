@@ -9,6 +9,12 @@ export const NATIVE_QUEUE_MAX_DELAY_SECONDS = 86_400;
 export const NATIVE_QUEUE_MAX_MESSAGE_BYTES = 128_000;
 export const MAX_QUEUE_SUSPENSIONS = 256;
 /**
+ * The primary worker's refusal of a Queue consumer's delivery credential.
+ * The consumer matches it to fall back to its next credential, so both
+ * workers must agree on it.
+ */
+export const UNAUTHORIZED_QUEUE_DELIVERY = 'Unauthorized Queue delivery';
+/**
  * Spec 9 handoffs and holds behind a run's orchestrator per message. Neither
  * is an attempt, so they get their own, much larger budget (world-local's).
  */

@@ -77,6 +77,8 @@ export function createTokenCache(
 ): () => Promise<string> {
   const now = options.now ?? Date.now;
   let cached: CachedToken | undefined;
+  /** A refused token: rethrown without re-reading the source until `until`. */
+  let rejection: { error: TokenRejectedError; until: number } | undefined;
 
   async function readFresh(): Promise<CachedToken> {
     const { token, expiresAt } = parseSourceToken(label, await read());
@@ -93,13 +95,20 @@ export function createTokenCache(
   const sharedRead = createSharedRead(readFresh, TOKEN_READ_DEADLINE_MS, `${label} read`);
 
   return async () => {
+    if (rejection && now() < rejection.until) throw rejection.error;
     if (cached && now() < cached.refreshAt) return cached.token;
     try {
       cached = await sharedRead();
+      rejection = undefined;
       return cached.token;
     } catch (error) {
       const at = now();
-      if (!(error instanceof TokenRejectedError) && cached && at < cached.usableUntil) {
+      if (error instanceof TokenRejectedError) {
+        // A configuration error: fail, but do not hit the source on every call.
+        rejection = { error, until: at + TOKEN_FAILURE_BACKOFF_MS };
+        throw error;
+      }
+      if (cached && at < cached.usableUntil) {
         cached.refreshAt = Math.min(at + TOKEN_FAILURE_BACKOFF_MS, cached.usableUntil);
         return cached.token;
       }

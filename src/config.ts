@@ -62,7 +62,8 @@ export interface CelldWorldConfig {
    * Like `tokenFile`, for any other platform's workload identity (a
    * metadata server, SPIFFE, CI OIDC): returns a current OIDC JWT. The
    * result is cached until a minute before its `exp`, re-read every minute.
-   * Takes precedence over `tokenFile`.
+   * Must settle within 10 seconds, or the read counts as failed. Takes
+   * precedence over `tokenFile`.
    */
   getToken?: () => Promise<string>;
   /**

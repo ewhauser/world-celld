@@ -122,6 +122,26 @@ describe('token cache', () => {
     await expect(get()).rejects.toThrow(/wrong audience/);
   });
 
+  it('backs off after a rejected token instead of re-reading on every call', async () => {
+    let audience = 'world-celld-callback';
+    const read = vi.fn<() => Promise<string>>(async () =>
+      jwt({ exp: NOW / 1000 + 3600, aud: audience }),
+    );
+    const get = createTokenCache('t', read, {
+      now: clock,
+      check: () => {
+        if (audience !== 'world-celld-rpc') throw new Error('wrong audience');
+      },
+    });
+    await expect(get()).rejects.toThrow(/wrong audience/);
+    await expect(get()).rejects.toThrow(/wrong audience/);
+    expect(read).toHaveBeenCalledTimes(1);
+    audience = 'world-celld-rpc';
+    now += TOKEN_FAILURE_BACKOFF_MS;
+    await expect(get()).resolves.toContain('.');
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   it('refuses a token its check rejects', async () => {
     const get = createTokenCache('t', async () => jwt({ exp: NOW / 1000 + 3600 }), {
       now: clock,
@@ -139,6 +159,33 @@ describe('shared reads', () => {
     const shared = createSharedRead(read, 1_000, 'r');
     await expect(Promise.all([shared(), shared()])).resolves.toEqual([7, 7]);
     expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives each caller the full deadline from when it joins', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: number) => void;
+      const read = vi.fn<() => Promise<number>>(
+        () =>
+          new Promise<number>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const shared = createSharedRead(read, 1_000, 'slow read');
+      const first = shared().then(
+        () => 'settled',
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      );
+      await vi.advanceTimersByTimeAsync(900);
+      const late = shared();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await first).toMatch(/did not finish/);
+      finish(5);
+      await expect(late).resolves.toBe(5);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('gives up on a read that never settles and starts a new one after the deadline', async () => {

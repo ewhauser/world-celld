@@ -312,6 +312,8 @@ class IssuerKeys {
   #loadedAt = -Infinity;
   #attemptedAt = -Infinity;
   #failedAt = -Infinity;
+  /** A background refresh is running: later stale requests leave it alone. */
+  #refreshing = false;
   /** One read at a time; callers (possibly other requests) share it. */
   readonly #load: () => Promise<void>;
 
@@ -382,12 +384,22 @@ class IssuerKeys {
     if (!this.#keys) {
       if (!this.#mayRead(0)) throw new Error('issuer keys are unavailable (backing off)');
       await this.#load();
-    } else if (this.#now() - this.#loadedAt >= KEY_REFRESH_MS && this.#mayRead(0)) {
+    } else if (
+      !this.#refreshing &&
+      this.#now() - this.#loadedAt >= KEY_REFRESH_MS &&
+      this.#mayRead(0)
+    ) {
       // Stale but usable: verify with these keys now, refresh in the
-      // background, and keep them if the refresh fails.
-      const refresh = this.#load().catch((error: unknown) => {
-        debug(`issuer key refresh failed, keeping cached keys: ${String(error)}`);
-      });
+      // background, and keep them if the refresh fails. Only the request
+      // that starts the refresh keeps it alive (waitUntil); the rest skip it.
+      this.#refreshing = true;
+      const refresh = this.#load()
+        .catch((error: unknown) => {
+          debug(`issuer key refresh failed, keeping cached keys: ${String(error)}`);
+        })
+        .finally(() => {
+          this.#refreshing = false;
+        });
       context?.waitUntil?.(refresh);
     }
     try {

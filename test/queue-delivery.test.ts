@@ -1,3 +1,4 @@
+import { UNAUTHORIZED_QUEUE_DELIVERY } from '../src/queue-protocol.js';
 import type { QueueRunStub } from '../src/worker/router.js';
 import type { QueuePayloadStore } from '../src/worker/queue-payload-store.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -104,7 +105,7 @@ describe('internal Queue delivery', () => {
       kind: 'complete',
     });
     await expect(deliverQueueMessage(env, 'neither', envelope, 1)).rejects.toThrow(
-      /Unauthorized Queue delivery/,
+      new RegExp(`^${UNAUTHORIZED_QUEUE_DELIVERY}$`),
     );
     delete env.WORLD_SECRET;
     await expect(deliverQueueMessage(env, 'secret', envelope, 1)).rejects.toThrow(/Unauthorized/);

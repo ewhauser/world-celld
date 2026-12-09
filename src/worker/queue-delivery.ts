@@ -6,6 +6,7 @@ import {
   parseQueueSuspension,
   QUEUE_CLAIM_STALE_MS,
   queueOrphanName,
+  UNAUTHORIZED_QUEUE_DELIVERY,
   validateNativeQueueEnvelope,
 } from '../queue-protocol.js';
 import { queueDelayDeadline } from '../validation.js';
@@ -77,9 +78,6 @@ async function readResponseText(response: Response): Promise<string> {
     reader.releaseLock();
   }
 }
-
-/** The error `deliverQueueMessage` throws for a refused credential. */
-export const UNAUTHORIZED_QUEUE_DELIVERY = 'Unauthorized Queue delivery';
 
 async function deliveryCredentialAccepted(secret: unknown, accepted: string[]): Promise<boolean> {
   if (typeof secret !== 'string' || !secret) return false;
