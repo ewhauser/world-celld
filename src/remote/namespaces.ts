@@ -158,6 +158,25 @@ async function listResolvedRuns(
 export interface RemoteEnvCapabilities {
   /** The worker's run cells implement the spec 9 in-band writer fence. */
   inBandFence?: boolean;
+  /** The worker's run cells serve `waitForEvents`, the live event feed. */
+  eventFeed?: boolean;
+}
+
+function makeRunNamespace(transport: RpcTransport) {
+  return {
+    idFromName(name: string) {
+      return { toString: () => name };
+    },
+    get(id: { toString(): string }): WorkflowRunDOStub {
+      const name = id.toString();
+      const stub = makeStub<WorkflowRunDOStub>(transport, 'runs', name, RUNS);
+      // One attempt: a feed read that fails ends its feed, and the runtime
+      // falls back to polling. The signal ends the cell's wait with the feed.
+      stub.waitForEvents = (request, signal) =>
+        callDO(transport, 'runs', name, 'waitForEvents', [request], { signal });
+      return stub;
+    },
+  };
 }
 
 export function createRemoteEnv(
@@ -171,8 +190,9 @@ export function createRemoteEnv(
   const workflowIndex = createWorkflowIndex({ runCatalog, hookTokens, hookIds });
   return {
     WORKFLOW_DB: {
-      ...makeNamespace<WorkflowRunDOStub>(transport, 'runs', RUNS),
+      ...makeRunNamespace(transport),
       ...(capabilities.inBandFence === true ? { inBandFence: true } : {}),
+      ...(capabilities.eventFeed === true ? { eventFeed: true } : {}),
     },
     WORKFLOW_STREAMS: makeStreamNamespace(transport),
     WORKFLOW_INDEX: {

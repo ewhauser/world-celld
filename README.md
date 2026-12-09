@@ -92,6 +92,24 @@ The adapter mints spec 9 when the connected worker fences in-band writes:
   re-run of the running delivery (up to 32, then a handoff), and a start,
   legacy resume, `run.wakeUp()` or recovery message waits for its turn. The
   fence keeps an overlap the gate's lease lets through correct.
+- **Live event feed.** `events.subscribe` pushes a run's newly committed
+  events to its running orchestrator. The feed is a long-poll read on the run
+  cell (`waitForEvents`, up to 20 s, one request at a time per feed) that
+  returns as soon as a commit lands, so a background step's outcome reaches
+  the orchestrator without a queue hop or a full log load. With the feed live,
+  an orchestrator with nothing left to run lingers on it for
+  `WORKFLOW_ORCHESTRATOR_LINGER_MS` (5 s) before acknowledging, holding its
+  Queue delivery, so a burst of outcomes lands on one warm invocation. At most
+  `maxEventFeeds` feeds are open per World (32 by default); past that a
+  delivery polls and does not linger, and `0` turns the feed off. A failed
+  read ends the feed through `onError`, and the runtime falls back to its
+  log-tail poll. Hook resumes come through the feed too, so a resume a
+  lingering delivery consumes does not record `workflow.resume.total_ms`.
+  With a 5 ms hop and every step in the background, a three-step sequential
+  workflow drops from about 375 ms to 200 ms and a 3 × 5 fan-out from 480 ms
+  to 280 ms, with less than half the full log loads (see
+  `scripts/bench-event-feed.mjs`). The cost is about one feed read per event
+  committed while a feed is live, the orchestrator's own writes included.
 
 **Rollout.** Deploy the worker and its queue consumer across the fleet first.
 `createWorld()` (which `WORKFLOW_TARGET_WORLD=@ewhauser/world-celld` uses)
@@ -397,6 +415,7 @@ variable is shown below.
 | `streamLongPollMs`      | —                          | `20000`                  |
 | `streamFlushIntervalMs` | —                          | `0`                      |
 | `rpcTimeoutMs`          | —                          | `30000` (max `300000`)   |
+| `maxEventFeeds`         | `CELLD_MAX_EVENT_FEEDS`    | `32` (`0` disables)      |
 
 The deployed worker also accepts these celld variables:
 

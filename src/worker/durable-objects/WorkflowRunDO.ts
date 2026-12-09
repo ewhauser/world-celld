@@ -69,6 +69,13 @@ import {
   TOMBSTONE_KEY,
 } from '../../retention.js';
 import { MAX_RUN_INDEX_PUBLICATION_LIFETIME_MS } from '../../lifecycle.js';
+import {
+  EventFeedLimitError,
+  type EventFeedPage,
+  type EventFeedRequest,
+  MAX_EVENT_FEED_WAITERS_PER_RUN,
+  validateEventFeedRequest,
+} from '../../event-feed-protocol.js';
 import { isNonNegativeSafeInteger, isPositiveSafeInteger, isRecord } from '../../validation.js';
 import {
   QUEUE_PAYLOAD_REGISTRY_PREFIX,
@@ -262,6 +269,10 @@ function validRunQueueClaimName(claimName: unknown): claimName is string {
   return typeof claimName === 'string' && claimName.startsWith('claim:');
 }
 
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+}
+
 interface QueuePayloadOrphanState extends QueuePayloadOrphan {
   generation: number;
   deleting: boolean;
@@ -278,6 +289,11 @@ interface QueuePayloadOrphanState extends QueuePayloadOrphan {
  * at publication time and serialize its deliveries until completion.
  */
 export class WorkflowRunDO extends DurableObject {
+  /** Bumped after every commit that may have appended events. */
+  private eventVersion = 0;
+  /** Live feed reads waiting for the next commit (`waitForEvents`). */
+  private readonly eventWaiters = new Set<() => void>();
+
   private now(): number {
     const clock = (this.env as WorkflowRunDOEnv)?.clock;
     return typeof clock === 'function' ? clock() : Date.now();
@@ -355,6 +371,13 @@ export class WorkflowRunDO extends DurableObject {
       );
     }
     if (request.cleanup !== undefined) validateCleanupRequest(request.cleanup, true);
+    const outcome = await this.applyEventTransaction(request);
+    // After the commit, never inside it: a woken feed read must see the event.
+    if (outcome.ok) this.wakeEventWaiters();
+    return outcome;
+  }
+
+  private async applyEventTransaction(request: ApplyEventRequest): Promise<ApplyEventOutcome> {
     return await this.ctx.storage.transaction(async (txn) => {
       const now = new Date(this.now());
       const retention = await this.retentionState(txn, now.getTime(), { withEventSequence: true });
@@ -583,6 +606,7 @@ export class WorkflowRunDO extends DurableObject {
       }
       return disposal;
     });
+    this.wakeEventWaiters();
     // The hook-ID shard is unrelated to the token, so the takeover does not
     // wait on it. The hook is already disposed, and the retention marker its
     // hook_created wrote makes terminal cleanup release it again if this is
@@ -687,6 +711,79 @@ export class WorkflowRunDO extends DurableObject {
         (event) => event.eventId,
       );
       return { ok: true, value: withEventLogSnapshot(page, counters) };
+    });
+  }
+
+  /**
+   * The run's live event feed: the events above `afterSlot`, in slot order,
+   * or, when there are none yet, the first ones committed within `waitMs`.
+   * An empty page means the wait ran out. Bounded per cell, and aborted with
+   * the caller's request.
+   */
+  async waitForEvents(
+    request: EventFeedRequest,
+    signal?: AbortSignal,
+  ): Promise<RunReadOutcome<EventFeedPage<Event>>> {
+    request = validateEventFeedRequest(request);
+    const deadline = Date.now() + request.waitMs;
+    for (;;) {
+      // Observed before the read: a commit between the read and the wait
+      // below changes the version, so the wait returns at once.
+      const observed = this.eventVersion;
+      const page = await this.readEventsAfter(request);
+      if (!page.ok || page.value.data.length > 0) return page;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return page;
+      if (this.eventVersion === observed) {
+        if (this.eventWaiters.size >= MAX_EVENT_FEED_WAITERS_PER_RUN) {
+          throw new EventFeedLimitError(
+            `Run already holds ${MAX_EVENT_FEED_WAITERS_PER_RUN} live event feed reads`,
+          );
+        }
+        await this.waitForEventCommit(remainingMs, signal);
+      }
+    }
+  }
+
+  private async readEventsAfter(
+    request: EventFeedRequest,
+  ): Promise<RunReadOutcome<EventFeedPage<Event>>> {
+    return this.read(async (txn) => {
+      const page = await listByPrefix<Event>(
+        storeFrom(txn),
+        EVENT_KEY_PREFIX,
+        {
+          limit: request.limit,
+          cursor: request.afterSlot >= 1 ? slotToEventId(request.afterSlot) : undefined,
+          sortOrder: 'asc',
+        },
+        (event) => event.eventId,
+      );
+      return { data: page.data, hasMore: page.hasMore };
+    });
+  }
+
+  private wakeEventWaiters(): void {
+    this.eventVersion += 1;
+    for (const wake of Array.from(this.eventWaiters)) wake();
+  }
+
+  /** Resolves on the next commit or after `waitMs`; rejects on abort. */
+  private waitForEventCommit(waitMs: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(abortReason(signal));
+    return new Promise<void>((resolve, reject) => {
+      const finish = (error?: unknown) => {
+        clearTimeout(timer);
+        this.eventWaiters.delete(wake);
+        signal?.removeEventListener('abort', onAbort);
+        if (error === undefined) resolve();
+        else reject(error);
+      };
+      const wake = () => finish();
+      const onAbort = () => finish(abortReason(signal!));
+      const timer = setTimeout(wake, waitMs);
+      this.eventWaiters.add(wake);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 

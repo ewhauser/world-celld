@@ -16,6 +16,7 @@ import type {
   Event,
   EventListResponse,
   EventResult,
+  EventsSubscribeOptions,
   GetEventParams,
   GetHookParams,
   GetStepParams,
@@ -62,6 +63,12 @@ import { type HookReservation, runIndexMetadata } from './indexes.js';
 import { FleetTransportError } from './remote/errors.js';
 import { listRunsPage, MAX_RUN_LIST_LIMIT, type RunListRequest } from './run-list.js';
 import { compact } from './util.js';
+import { createRunEventFeed } from './event-feed.js';
+import {
+  type EventFeedPage,
+  type EventFeedRequest,
+  MAX_EVENT_FEED_WAIT_MS,
+} from './event-feed-protocol.js';
 import type { RunReadOutcome } from './retention.js';
 
 /**
@@ -91,6 +98,11 @@ export interface WorkflowRunDOStub {
       Omit<EventListPage, 'snapshot'> & Partial<Pick<EventListPage, 'snapshot'>>
     >
   >;
+  /** The live event feed's long-poll read; workers before it lack the method. */
+  waitForEvents?(
+    request: EventFeedRequest,
+    signal?: AbortSignal,
+  ): Promise<RunReadOutcome<EventFeedPage<Event>>>;
   listSteps(params?: {
     limit?: number;
     cursor?: string;
@@ -120,6 +132,11 @@ export interface WorkflowRunDONamespace {
    * an older worker refuses.
    */
   readonly inBandFence?: boolean;
+  /**
+   * The run cells serve `waitForEvents`. Set only when the connected worker
+   * said so: the World then offers `events.subscribe`.
+   */
+  readonly eventFeed?: boolean;
 }
 
 export interface DurableObjectIdLike {
@@ -133,6 +150,10 @@ export interface CloudflareStorageConfig {
   };
   deploymentId: string;
   runRetentionMs?: number;
+  /** Most live event feeds at once; `0` (the default) offers none. */
+  maxEventFeeds?: number;
+  /** Duration of one idle feed read. Default: {@link MAX_EVENT_FEED_WAIT_MS} */
+  eventFeedWaitMs?: number;
 }
 
 interface HookAdmission {
@@ -650,6 +671,23 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
     return filterData(parseRun(run), params?.resolveData, ['input', 'output']);
   };
 
+  const maxEventFeeds = config.maxEventFeeds ?? 0;
+  const eventFeed =
+    env.WORKFLOW_DB.eventFeed === true && maxEventFeeds > 0
+      ? createRunEventFeed({
+          maxFeeds: maxEventFeeds,
+          waitMs: config.eventFeedWaitMs ?? MAX_EVENT_FEED_WAIT_MS,
+          async read(runId, request, signal) {
+            const stub = getRunDO(runId);
+            if (!stub.waitForEvents) {
+              throw new WorkflowWorldError('world-celld: run cells serve no live event feed');
+            }
+            const page = unwrapRead(await stub.waitForEvents(request, signal));
+            return { data: page.data.map(parseEvent), hasMore: page.hasMore };
+          },
+        })
+      : undefined;
+
   return {
     runs: {
       get: runsGet,
@@ -1075,6 +1113,18 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           hasMore,
         };
       },
+      // Offered only when the worker serves the feed: the runtime lingers
+      // only on a World that has it, and polls one that does not.
+      ...(eventFeed
+        ? {
+            subscribe: (
+              runId: string,
+              afterSlot: number,
+              onEvent: (event: Event) => void,
+              options?: EventsSubscribeOptions,
+            ) => eventFeed.subscribe(runId, afterSlot, onEvent, options),
+          }
+        : {}),
     },
 
     steps: {
