@@ -300,7 +300,7 @@ jobs:
     name: Publish to npm
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     environment: release
     permissions:
       contents: read
@@ -372,14 +372,16 @@ jobs:
         env:
           EXPECTED_INTEGRITY: ${{ steps.publish.outputs.integrity }}
         run: |
-          for _ in {1..24}; do
+          # npm may report "Your package is being processed" and take several
+          # minutes before the version is visible through `npm view`.
+          for _ in {1..60}; do
             if REGISTRY_INTEGRITY=$(npm view "@ewhauser/world-celld@$RELEASE_VERSION" dist.integrity 2>/dev/null) && \
               test "$REGISTRY_INTEGRITY" = "$EXPECTED_INTEGRITY"; then
               exit 0
             fi
-            sleep 5
+            sleep 10
           done
-          echo "npm registry did not expose the expected integrity within two minutes" >&2
+          echo "npm registry did not expose the expected integrity within ten minutes" >&2
           exit 1
       - name: Read back canonical registry package
         env:
