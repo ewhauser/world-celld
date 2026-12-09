@@ -164,6 +164,8 @@ export interface RemoteEnvCapabilities {
   eventFeed?: boolean;
   /** The worker's run cells serve `applyEventBatch` (`events.createBatch`). */
   eventBatch?: boolean;
+  /** The worker's run cells serve `waitForTerminalRun` (`runs.waitForTerminalStatus`). */
+  runStatusWait?: boolean;
 }
 
 function makeRunNamespace(transport: RpcTransport) {
@@ -178,6 +180,10 @@ function makeRunNamespace(transport: RpcTransport) {
       // falls back to polling. The signal ends the cell's wait with the feed.
       stub.waitForEvents = (request, signal) =>
         callDO(transport, 'runs', name, 'waitForEvents', [request], { signal });
+      // One attempt: a retry would wait again past the caller's budget. The
+      // storage layer answers a failed wait with a plain (retried) read.
+      stub.waitForTerminalRun = (request, signal) =>
+        callDO(transport, 'runs', name, 'waitForTerminalRun', [request], { signal });
       return stub;
     },
   };
@@ -198,6 +204,7 @@ export function createRemoteEnv(
       ...(capabilities.inBandFence === true ? { inBandFence: true } : {}),
       ...(capabilities.eventFeed === true ? { eventFeed: true } : {}),
       ...(capabilities.eventBatch === true ? { eventBatch: true } : {}),
+      ...(capabilities.runStatusWait === true ? { runStatusWait: true } : {}),
     },
     WORKFLOW_STREAMS: makeStreamNamespace(transport),
     WORKFLOW_INDEX: {

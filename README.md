@@ -128,6 +128,20 @@ The adapter mints spec 9 when the connected worker fences in-band writes:
   of 64 parallel steps starts about 85 ms after the run is created instead of
   555 ms, and the run finishes in about 110 ms instead of 590 ms, with a third
   fewer run-cell writes.
+- **Waiting for a run to finish.** `runs.waitForTerminalStatus` lets
+  `await run.returnValue` hold one long poll on the run cell
+  (`waitForTerminalRun`, up to 20 s per request, below `rpcTimeoutMs`)
+  instead of reading the run every second. The cell answers as soon as the
+  commit that ends the run lands, or with the run's snapshot when the wait
+  runs out; a longer budget is served by consecutive waits. A wait that fails
+  in transit, or finds the cell already holding 32 waits, answers with a
+  plain read, and the runtime paces its next call. A missing or expired run
+  fails as `runs.get` does. Only `createWorld()` offers it, when its probe
+  reports the worker serves it (`runStatusWait`). With a 5 ms hop the time
+  from a run's completion to `returnValue` resolving drops from about 960 ms
+  to 8 ms, and a 1 s sleep workflow is awaited with 2 fleet requests instead
+  of 4 (see `scripts/bench-return-value.mjs`); a long run costs one request
+  per 20 s instead of one per second.
 
 **Rollout.** Deploy the worker and its queue consumer across the fleet first.
 `createWorld()` (which `WORKFLOW_TARGET_WORLD=@ewhauser/world-celld` uses)

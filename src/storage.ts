@@ -36,6 +36,7 @@ import type {
   Step,
   StepWithoutData,
   Storage,
+  WaitForTerminalRunStatusParams,
   WorkflowRun,
   WorkflowRunWithoutData,
 } from '@workflow/world';
@@ -44,6 +45,7 @@ import {
   EventSchema,
   HookSchema,
   isStartHookId,
+  isTerminalWorkflowRunStatus,
   ulidToDate,
   startHookId,
   StepSchema,
@@ -74,6 +76,7 @@ import {
   type EventFeedRequest,
   MAX_EVENT_FEED_WAIT_MS,
 } from './event-feed-protocol.js';
+import { MAX_RUN_STATUS_WAIT_MS, type RunStatusWaitRequest } from './run-status-wait-protocol.js';
 import type { RunReadOutcome } from './retention.js';
 
 /**
@@ -110,6 +113,11 @@ export interface WorkflowRunDOStub {
     request: EventFeedRequest,
     signal?: AbortSignal,
   ): Promise<RunReadOutcome<EventFeedPage<Event>>>;
+  /** `runs.waitForTerminalStatus`'s long-poll read; workers before it lack the method. */
+  waitForTerminalRun?(
+    request: RunStatusWaitRequest,
+    signal?: AbortSignal,
+  ): Promise<RunReadOutcome<WorkflowRun | null>>;
   listSteps(params?: {
     limit?: number;
     cursor?: string;
@@ -149,6 +157,11 @@ export interface WorkflowRunDONamespace {
    * worker said so: the World then offers `events.createBatch`.
    */
   readonly eventBatch?: boolean;
+  /**
+   * The run cells serve `waitForTerminalRun`. Set only when the connected
+   * worker said so: the World then offers `runs.waitForTerminalStatus`.
+   */
+  readonly runStatusWait?: boolean;
 }
 
 export interface DurableObjectIdLike {
@@ -166,6 +179,8 @@ export interface CloudflareStorageConfig {
   maxEventFeeds?: number;
   /** Duration of one idle feed read. Default: {@link MAX_EVENT_FEED_WAIT_MS} */
   eventFeedWaitMs?: number;
+  /** Longest one run status wait. Default: {@link MAX_RUN_STATUS_WAIT_MS} */
+  runStatusWaitMs?: number;
 }
 
 interface HookAdmission {
@@ -656,6 +671,17 @@ function parseSnapshot(value: unknown): { seq: number; seqInBand: number } {
   return { seq: value.seq as number, seqInBand: value.seqInBand as number };
 }
 
+/**
+ * A failed run status wait the World answers with a plain read instead: the
+ * fleet was unreachable, overloaded or failed, which a retried `get` may
+ * still get through.
+ */
+function isTransientWaitFailure(error: unknown): boolean {
+  if (error instanceof FleetTransportError) return true;
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === 'number' && (status === 429 || status >= 500);
+}
+
 function unwrapRead<T>(outcome: RunReadOutcome<T>): T {
   if (!outcome.ok) {
     throw new RunExpiredError(outcome.message);
@@ -688,6 +714,51 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
     }
 
     return filterData(parseRun(run), params?.resolveData, ['input', 'output']);
+  };
+
+  const runStatusWaitMs = config.runStatusWaitMs ?? MAX_RUN_STATUS_WAIT_MS;
+  /**
+   * `runs.waitForTerminalStatus` on the run cell's long poll. The budget is
+   * served by consecutive waits of at most `runStatusWaitMs` each, so one
+   * HTTP request never outlives the fleet RPC deadline. Every path ends by
+   * the budget: a wait that ends early (the cell's cap) or fails in transit
+   * answers with a snapshot, which the contract allows; the runtime paces its
+   * next call.
+   */
+  const runsWaitForTerminalStatus = async (
+    runId: string,
+    params?: WaitForTerminalRunStatusParams,
+  ): Promise<WorkflowRun | WorkflowRunWithoutData> => {
+    const signal = params?.signal;
+    signal?.throwIfAborted();
+    const stub = getRunDO(runId);
+    if (!stub.waitForTerminalRun) return await runsGet(runId, params);
+    const timeoutMs = params?.timeoutMs;
+    const budgetMs = typeof timeoutMs === 'number' && timeoutMs >= 0 ? timeoutMs : runStatusWaitMs;
+    const deadline = Date.now() + budgetMs;
+    for (;;) {
+      const waitMs = Math.max(0, Math.min(runStatusWaitMs, Math.ceil(deadline - Date.now())));
+      const started = Date.now();
+      let outcome: RunReadOutcome<WorkflowRun | null>;
+      try {
+        outcome = await stub.waitForTerminalRun({ waitMs }, signal);
+      } catch (error) {
+        if (signal?.aborted) throw signal.reason ?? error;
+        if (!isTransientWaitFailure(error)) throw error;
+        return await runsGet(runId, params);
+      }
+      const run = unwrapRead(outcome);
+      if (!run) throw new WorkflowRunNotFoundError(runId);
+      if (
+        isTerminalWorkflowRunStatus(run.status) ||
+        waitMs === 0 ||
+        Date.now() >= deadline ||
+        // Ended before its wait ran out: the cell held its cap of waits.
+        Date.now() - started < waitMs
+      ) {
+        return filterData(parseRun(run), params?.resolveData, ['input', 'output']);
+      }
+    }
   };
 
   const maxEventFeeds = config.maxEventFeeds ?? 0;
@@ -736,6 +807,11 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
   return {
     runs: {
       get: runsGet,
+      // Offered only when the worker serves the wait: without it the runtime
+      // interval-polls `get`, as it always has.
+      ...(env.WORKFLOW_DB.runStatusWait === true
+        ? { waitForTerminalStatus: runsWaitForTerminalStatus }
+        : {}),
 
       async list(
         params?: ListWorkflowRunsParams,

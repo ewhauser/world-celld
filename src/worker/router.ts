@@ -4,7 +4,9 @@
  * Routes:
  *   GET  /v1/health                              — liveness + spec version (unauthenticated)
  *   POST /v1/rpc/{binding}/{name}/{method}       — DO RPC (bearer auth); runs.waitForEvents
- *                                                  is the run's bounded long-poll event feed
+ *                                                  is the run's bounded long-poll event feed,
+ *                                                  runs.waitForTerminalRun its bounded
+ *                                                  long-poll wait for a terminal status
  *   POST /v1/index/{domain}/{method}             — cohesive index operation
  *   GET  /v1/streams/{name}/chunks               — bounded binary long-poll read
  *   POST /v1/streams/{name}/chunks               — bounded binary batch append
@@ -42,6 +44,7 @@ import {
   type StreamWriteResult,
 } from '../stream-protocol.js';
 import { validateEventFeedRequest } from '../event-feed-protocol.js';
+import { validateRunStatusWaitRequest } from '../run-status-wait-protocol.js';
 import { authenticate } from './auth.js';
 import { cellQueueClaim, runQueueClaim, type QueueClaimHandle } from './queue-claims.js';
 import { INDEX_OPERATIONS, type IndexOperation, validateIndexRequest } from './index-validation.js';
@@ -239,6 +242,7 @@ const BINDINGS: Record<string, { env: keyof WorkerEnv; methods: ReadonlySet<stri
       'getEvent',
       'listEvents',
       'waitForEvents',
+      'waitForTerminalRun',
       'listSteps',
       'listHooks',
       'getCleanupStatus',
@@ -725,6 +729,8 @@ export function createRouter(env: WorkerEnv) {
               eventFeed: Boolean(env.WORKFLOW_DB),
               // Run cells serve `applyEventBatch` (`events.createBatch`).
               eventBatch: Boolean(env.WORKFLOW_DB),
+              // Run cells serve `waitForTerminalRun` (runs.waitForTerminalStatus).
+              runStatusWait: Boolean(env.WORKFLOW_DB),
             };
             break;
           case 'hooks.reserve-start':
@@ -955,6 +961,22 @@ export function createRouter(env: WorkerEnv) {
           );
         }
         args = [batchRequest];
+      } catch (error) {
+        return errorResponse(400, 'BadRequest', (error as Error).message);
+      }
+    }
+
+    if (bindingKey === 'runs' && method === 'waitForTerminalRun') {
+      if (args.length !== 1) {
+        return errorResponse(
+          400,
+          'BadRequest',
+          'waitForTerminalRun expects exactly one request argument',
+        );
+      }
+      try {
+        // The caller's abort ends the cell's wait with the request.
+        args = [validateRunStatusWaitRequest(args[0]), request.signal];
       } catch (error) {
         return errorResponse(400, 'BadRequest', (error as Error).message);
       }
