@@ -19,6 +19,7 @@
  */
 import { SPEC_VERSION_CURRENT, type WorkflowRun } from '@workflow/world';
 import { type ApplyEventSuccess, parseApplyEventRequest } from '../apply-event.js';
+import { parseApplyEventBatchRequest } from '../apply-event-batch.js';
 import { rpcParse, rpcStringify } from '../codec.js';
 import type { RunReadOutcome } from '../retention.js';
 import { listRunsPage } from '../run-list.js';
@@ -240,6 +241,7 @@ const BINDINGS: Record<string, { env: keyof WorkerEnv; methods: ReadonlySet<stri
     env: 'WORKFLOW_DB',
     methods: new Set([
       'applyEvent',
+      'applyEventBatch',
       'applyStartHookEvent',
       'getLifecycleStatus',
       'getRun',
@@ -620,6 +622,8 @@ export function createRouter(env: WorkerEnv) {
               eventFeed: Boolean(env.WORKFLOW_DB),
               // `/v1/queue/send-batch` publishes several messages per request.
               queueBatch: Boolean(env.WORKFLOW_DB && env.WORKFLOW_QUEUE),
+              // Run cells serve `applyEventBatch` (`events.createBatch`).
+              eventBatch: Boolean(env.WORKFLOW_DB),
               // Run cells serve `waitForTerminalRun` (runs.waitForTerminalStatus).
               runStatusWait: Boolean(env.WORKFLOW_DB),
             };
@@ -828,6 +832,30 @@ export function createRouter(env: WorkerEnv) {
           );
         }
         args = [applyRequest];
+      } catch (error) {
+        return errorResponse(400, 'BadRequest', (error as Error).message);
+      }
+    }
+
+    if (bindingKey === 'runs' && method === 'applyEventBatch') {
+      if (args.length !== 1) {
+        return errorResponse(
+          400,
+          'BadRequest',
+          'applyEventBatch expects exactly one request argument',
+        );
+      }
+      try {
+        // Refuses an unbatchable or oversized batch whole, before the cell.
+        const batchRequest = parseApplyEventBatchRequest(args[0]);
+        if (batchRequest.runId !== name) {
+          return errorResponse(
+            400,
+            'BadRequest',
+            `applyEventBatch runId "${batchRequest.runId}" does not match routed run "${name}"`,
+          );
+        }
+        args = [batchRequest];
       } catch (error) {
         return errorResponse(400, 'BadRequest', (error as Error).message);
       }
