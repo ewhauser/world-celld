@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.12.1 (2026-12-09)
+
+## What's Changed
+* ci: wait up to ten minutes for npm to expose a published version by @ewhauser in https://github.com/ewhauser/world-celld/pull/126
+
+
+**Full Changelog**: https://github.com/ewhauser/world-celld/compare/v0.12.0...v0.12.1
+
 ## 0.12.0 (2026-12-09)
 
 ## What's Changed
