@@ -193,6 +193,27 @@ export type RunQueueReservation =
   | { ok: true; scope: 'cell' }
   | { ok: true; scope: 'run'; admitted: boolean; messageId: string; publicationPending?: true };
 
+/**
+ * Most messages one `/v1/queue/send-batch` request carries. Core sends a
+ * fan-out's step messages 16 at a time; world-vercel's ceiling is 100.
+ */
+export const MAX_QUEUE_BATCH_MESSAGES = 100;
+
+/** One message of a `/v1/queue/send-batch` request. */
+export interface NativeQueueBatchEntry {
+  envelope: NativeQueueEnvelope;
+  options?: NativeQueueSendOptions;
+}
+
+/**
+ * Outcome of one message of a batched send, in request order: what the
+ * single `/v1/queue/send` route answers for it, as a value. `status` is the
+ * HTTP status the single route would have returned.
+ */
+export type NativeQueueBatchSendResult =
+  | { messageId: string }
+  | { error: { status: number; name: string; message: string } };
+
 export interface NativeQueueSendOptions {
   delaySeconds?: number;
 }

@@ -114,6 +114,16 @@ The adapter mints spec 9 when the connected worker fences in-band writes:
   to 280 ms, with less than half the full log loads (see
   `scripts/bench-event-feed.mjs`). The cost is about one feed read per event
   committed while a feed is live, the orchestrator's own writes included.
+- **Batched sends.** `queueBatch` publishes a fan-out's step messages in one
+  request per 100 messages (the runtime sends them 16 at a time). The worker
+  gives each message the same idempotency claim, payload offload and
+  publication as a single send, makes one run-cell call per stage for each
+  run instead of one per message, and answers one outcome per message, in
+  order. A key repeated within a batch is published once. Only `createWorld()`
+  uses the batched route, and only against a worker that advertises it;
+  otherwise each message goes in its own request. With a 5 ms hop, publishing
+  16 offloaded step messages takes about 8.5 ms instead of 13 ms, and 64 take
+  about 10 ms instead of 19 ms (see `scripts/bench-queue-batch.mjs`).
 - **Batched writes.** `events.createBatch` writes a suspension's step and wait
   creations (up to 64 per batch on spec 9) with one run-cell call instead of
   one per event. The cell applies the batch in one transaction behind one

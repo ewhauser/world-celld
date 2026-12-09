@@ -14,7 +14,9 @@
  * Environment: BENCH_DELAY_MS, BENCH_RUNS (per workflow, default 5),
  * BENCH_WORKFLOWS (comma-separated file:workflow:args), plus any WORKFLOW_*
  * or CELLD_* setting, passed through to the app. CELLD_MAX_EVENT_FEEDS=0
- * turns the live feed off for a before/after comparison.
+ * turns the live feed off for a before/after comparison. Queue requests are
+ * counted by route: `/v1/queue/send` carries one message, and
+ * `/v1/queue/send-batch` (Queue.queueBatch) carries a fan-out's messages.
  */
 import cp from 'node:child_process';
 import http from 'node:http';
@@ -179,6 +181,8 @@ try {
         `${perRun('runs.listEvents')} listEvents,`,
         `${perRun('runs.waitForEvents')} waitForEvents,`,
         `${perRun('runs.applyEvent')} applyEvent,`,
+        `${perRun('/v1/queue/send')} queue sends,`,
+        `${perRun('/v1/queue/send-batch')} queue batch sends,`,
         `${((fleet.queuePublications.length - publicationsBefore) / RUNS).toFixed(1)} queue publications`,
       ].join(' '),
     );

@@ -12,7 +12,11 @@ import {
   type RunCatalogShardStub,
 } from '../indexes.js';
 import type { CelldQueueProducer } from '../queue.js';
-import type { NativeQueueSendResult } from '../queue-protocol.js';
+import type {
+  NativeQueueBatchEntry,
+  NativeQueueBatchSendResult,
+  NativeQueueSendResult,
+} from '../queue-protocol.js';
 import type { WorkflowRunDOStub } from '../storage.js';
 import type { StreamDOStub } from '../streamer.js';
 import type { RunListPage, RunListRequest } from '../run-list.js';
@@ -162,6 +166,8 @@ export interface RemoteEnvCapabilities {
   inBandFence?: boolean;
   /** The worker's run cells serve `waitForEvents`, the live event feed. */
   eventFeed?: boolean;
+  /** The worker serves `/v1/queue/send-batch`. */
+  queueBatch?: boolean;
   /** The worker's run cells serve `applyEventBatch` (`events.createBatch`). */
   eventBatch?: boolean;
   /** The worker's run cells serve `waitForTerminalRun` (`runs.waitForTerminalStatus`). */
@@ -272,6 +278,20 @@ export function createRemoteEnv(
           // consumer are at-least-once; do not add a blind transport retry.
           idempotent: false,
         }),
+      // Only a worker that advertised the route gets batches; an older one
+      // answers 404 and the queue sends one message per request instead.
+      ...(capabilities.queueBatch === true
+        ? {
+            sendBatch: (entries: NativeQueueBatchEntry[]) =>
+              callFleetRoute<NativeQueueBatchSendResult[]>(
+                transport,
+                '/v1/queue/send-batch',
+                [entries],
+                // Same as a single send: no blind transport retry.
+                { idempotent: false },
+              ),
+          }
+        : {}),
     } satisfies CelldQueueProducer,
   };
 }
