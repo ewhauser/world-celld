@@ -19,6 +19,7 @@ import {
   type JSONWebKeySet,
   type JWTVerifyGetKey,
 } from 'jose';
+import { createSharedRead, readBoundedText } from './shared-read.js';
 import { debug } from './util.js';
 
 export interface OidcConfig {
@@ -56,8 +57,18 @@ export interface OidcVerifierOptions {
   now?: () => number;
 }
 
+/** Per-request hooks for a verification. */
+export interface OidcVerifyContext {
+  /**
+   * Keeps a background key refresh alive after the response is sent (a
+   * Worker's `ctx.waitUntil`). Without it, a Workers runtime may cancel the
+   * refresh when the request ends; the next stale request then tries again.
+   */
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+
 /** Checks one presented bearer token; never throws. */
-export type OidcVerifier = (token: string) => Promise<boolean>;
+export type OidcVerifier = (token: string, context?: OidcVerifyContext) => Promise<boolean>;
 
 /** Asymmetric algorithms only: a shared-key (HS*) token proves nothing about the sender. */
 const ACCEPTED_ALGORITHMS = [
@@ -84,6 +95,8 @@ export const KEY_UNKNOWN_KID_COOLDOWN_MS = 30_000;
 /** After a failed key read, wait this long before trying again. */
 export const KEY_FAILURE_BACKOFF_MS = 5_000;
 const MAX_KEY_SET_BYTES = 256 * 1024;
+/** A shared key read (discovery plus JWKS) is abandoned after this. */
+const KEY_READ_DEADLINE_MS = 2 * KEY_FETCH_TIMEOUT_MS + 1_000;
 
 function isLoopbackHost(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
@@ -278,16 +291,16 @@ async function readJson(url: string, fetchImpl: typeof fetch): Promise<unknown> 
     await response.body?.cancel().catch(() => undefined);
     throw new Error(`${url} returned ${response.status}`);
   }
-  const text = await response.text();
-  if (text.length > MAX_KEY_SET_BYTES) throw new Error(`${url} response is too large`);
-  return JSON.parse(text);
+  return JSON.parse(await readBoundedText(response, MAX_KEY_SET_BYTES, `${url} response`));
 }
 
 /**
  * The issuer's keys. Keeps the last good set when a refresh fails, so a
- * short issuer outage never refuses a token those keys verify. Every read
- * that fails is followed by a backoff, so requests (forged ones included)
- * cannot turn into a stream of fetches to the issuer.
+ * short issuer outage never refuses a token those keys verify, and refreshes
+ * stale keys in the background, so a slow issuer never delays a request the
+ * cached keys can serve. Every read that fails is followed by a backoff, so
+ * requests (forged ones included) cannot turn into a stream of fetches to
+ * the issuer.
  */
 class IssuerKeys {
   readonly #config: OidcConfig;
@@ -299,7 +312,8 @@ class IssuerKeys {
   #loadedAt = -Infinity;
   #attemptedAt = -Infinity;
   #failedAt = -Infinity;
-  #pending: Promise<void> | undefined;
+  /** One read at a time; callers (possibly other requests) share it. */
+  readonly #load: () => Promise<void>;
 
   constructor(config: OidcConfig, options: OidcVerifierOptions) {
     this.#config = config;
@@ -308,6 +322,7 @@ class IssuerKeys {
     this.#now = options.now ?? Date.now;
     this.#jwksUrl = config.jwksUrl;
     if (config.jwks) this.#keys = createLocalJWKSet(config.jwks);
+    this.#load = createSharedRead(() => this.#read(), KEY_READ_DEADLINE_MS, 'issuer key read');
   }
 
   get #static(): boolean {
@@ -345,14 +360,6 @@ class IssuerKeys {
     }
   }
 
-  /** One read at a time; callers share it. */
-  #load(): Promise<void> {
-    this.#pending ??= this.#read().finally(() => {
-      this.#pending = undefined;
-    });
-    return this.#pending;
-  }
-
   #mayRead(cooldownMs: number): boolean {
     const now = this.#now();
     return (
@@ -362,15 +369,26 @@ class IssuerKeys {
     );
   }
 
-  readonly getKey: JWTVerifyGetKey = async (header, token) => {
+  /** The key lookup for one verification. */
+  getKey(context: OidcVerifyContext | undefined): JWTVerifyGetKey {
+    return async (header, token) => await this.#getKey(header, token, context);
+  }
+
+  async #getKey(
+    header: Parameters<JWTVerifyGetKey>[0],
+    token: Parameters<JWTVerifyGetKey>[1],
+    context: OidcVerifyContext | undefined,
+  ): Promise<Awaited<ReturnType<JWTVerifyGetKey>>> {
     if (!this.#keys) {
       if (!this.#mayRead(0)) throw new Error('issuer keys are unavailable (backing off)');
       await this.#load();
     } else if (this.#now() - this.#loadedAt >= KEY_REFRESH_MS && this.#mayRead(0)) {
-      // Stale but usable: refresh, and keep the old keys if that fails.
-      await this.#load().catch((error: unknown) => {
+      // Stale but usable: verify with these keys now, refresh in the
+      // background, and keep them if the refresh fails.
+      const refresh = this.#load().catch((error: unknown) => {
         debug(`issuer key refresh failed, keeping cached keys: ${String(error)}`);
       });
+      context?.waitUntil?.(refresh);
     }
     try {
       return await this.#keys!(header, token);
@@ -382,7 +400,7 @@ class IssuerKeys {
       }
       throw error;
     }
-  };
+  }
 }
 
 export function createOidcVerifier(
@@ -394,10 +412,10 @@ export function createOidcVerifier(
   const base = withoutTrailingSlash(config.issuer);
   const issuers = [base, `${base}/`];
 
-  return async (token) => {
+  return async (token, context) => {
     if (token.length === 0 || token.length > MAX_OIDC_TOKEN_BYTES) return false;
     try {
-      const { payload } = await jwtVerify(token, keys.getKey, {
+      const { payload } = await jwtVerify(token, keys.getKey(context), {
         issuer: issuers,
         audience: config.audience,
         algorithms: ACCEPTED_ALGORITHMS,

@@ -78,6 +78,17 @@ async function readResponseText(response: Response): Promise<string> {
   }
 }
 
+/** The error `deliverQueueMessage` throws for a refused credential. */
+export const UNAUTHORIZED_QUEUE_DELIVERY = 'Unauthorized Queue delivery';
+
+async function deliveryCredentialAccepted(secret: unknown, accepted: string[]): Promise<boolean> {
+  if (typeof secret !== 'string' || !secret) return false;
+  for (const value of accepted) {
+    if (await timingSafeEqual(secret, value)) return true;
+  }
+  return false;
+}
+
 /** Validate at the service boundary; callers cannot bypass auth via RPC. */
 export async function deliverQueueMessage(
   env: QueueDeliveryEnv,
@@ -86,12 +97,18 @@ export async function deliverQueueMessage(
   attempt: unknown,
   deliveryCount?: unknown,
 ): Promise<QueueDeliveryResult> {
-  // The consumer's own credential for this internal hop: QUEUE_DELIVERY_SECRET
-  // lets WORLD_SECRET stay empty when the RPC routes run on OIDC alone.
-  const deliverySecret = env.QUEUE_DELIVERY_SECRET || env.WORLD_SECRET;
-  if (!deliverySecret) throw new Error('QUEUE_DELIVERY_SECRET (or WORLD_SECRET) is not configured');
-  if (typeof secret !== 'string' || !secret || !(await timingSafeEqual(secret, deliverySecret))) {
-    throw new Error('Unauthorized Queue delivery');
+  // The consumer's credential for this internal hop: QUEUE_DELIVERY_SECRET
+  // lets WORLD_SECRET stay empty when the RPC routes run on OIDC alone. Both
+  // are accepted, so the two workers can be redeployed in either order while
+  // QUEUE_DELIVERY_SECRET is introduced.
+  const accepted = [env.QUEUE_DELIVERY_SECRET, env.WORLD_SECRET].filter(
+    (value): value is string => typeof value === 'string' && value.length > 0,
+  );
+  if (accepted.length === 0) {
+    throw new Error('QUEUE_DELIVERY_SECRET (or WORLD_SECRET) is not configured');
+  }
+  if (!(await deliveryCredentialAccepted(secret, accepted))) {
+    throw new Error(UNAUTHORIZED_QUEUE_DELIVERY);
   }
   // A malformed token source is a configuration error: refuse before claiming.
   if (env.WORKFLOW_CALLBACK_TOKEN_URL) validateCallbackTokenUrl(env.WORKFLOW_CALLBACK_TOKEN_URL);

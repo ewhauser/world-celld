@@ -7,6 +7,7 @@
  * and never hands out a token within a margin of its own `exp`.
  */
 import { MAX_OIDC_TOKEN_BYTES, unverifiedJwtClaims } from './oidc.js';
+import { createSharedRead } from './shared-read.js';
 
 /** Re-read the source at least this often, so a rotated token is picked up. */
 export const TOKEN_REFRESH_MS = 60_000;
@@ -17,12 +18,18 @@ export const TOKEN_EXPIRY_MARGIN_MS = 60_000;
  * trying the source again, so a dead source does not delay every request.
  */
 export const TOKEN_FAILURE_BACKOFF_MS = 10_000;
+/** A shared token read is abandoned after this (see createSharedRead). */
+export const TOKEN_READ_DEADLINE_MS = 10_000;
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 export interface TokenCacheOptions {
   /** Clock (tests). Default: Date.now. */
   now?: () => number;
-  /** Throws if the fresh token must not be presented (e.g. a wrong audience). */
+  /**
+   * Throws if the fresh token must not be presented (e.g. a wrong audience).
+   * That is a configuration error: it is raised at once, never papered over
+   * with the previously cached token.
+   */
   check?: (token: string) => void;
 }
 
@@ -54,10 +61,14 @@ export function parseSourceToken(label: string, raw: string): { token: string; e
   return { token, expiresAt: exp * 1000 };
 }
 
+/** The source returned a token that its holder must not present. */
+class TokenRejectedError extends Error {}
+
 /**
  * A getter for the current token from `read`. Concurrent callers share one
  * read. If a re-read fails, a token that has not reached its expiry margin is
- * still returned; otherwise the error propagates.
+ * still returned; otherwise the error propagates. A token the `check` refuses
+ * always throws.
  */
 export function createTokenCache(
   label: string,
@@ -66,29 +77,29 @@ export function createTokenCache(
 ): () => Promise<string> {
   const now = options.now ?? Date.now;
   let cached: CachedToken | undefined;
-  let inflight: Promise<CachedToken> | undefined;
 
   async function readFresh(): Promise<CachedToken> {
     const { token, expiresAt } = parseSourceToken(label, await read());
     const fetchedAt = now();
     const usableUntil = expiresAt - TOKEN_EXPIRY_MARGIN_MS;
     if (usableUntil <= fetchedAt) throw new Error(`${label} is expired`);
-    options.check?.(token);
+    try {
+      options.check?.(token);
+    } catch (error) {
+      throw new TokenRejectedError(error instanceof Error ? error.message : String(error));
+    }
     return { token, refreshAt: Math.min(fetchedAt + TOKEN_REFRESH_MS, usableUntil), usableUntil };
   }
+  const sharedRead = createSharedRead(readFresh, TOKEN_READ_DEADLINE_MS, `${label} read`);
 
   return async () => {
     if (cached && now() < cached.refreshAt) return cached.token;
-    inflight ??= readFresh().finally(() => {
-      inflight = undefined;
-    });
-    const pending = inflight;
     try {
-      cached = await pending;
+      cached = await sharedRead();
       return cached.token;
     } catch (error) {
       const at = now();
-      if (cached && at < cached.usableUntil) {
+      if (!(error instanceof TokenRejectedError) && cached && at < cached.usableUntil) {
         cached.refreshAt = Math.min(at + TOKEN_FAILURE_BACKOFF_MS, cached.usableUntil);
         return cached.token;
       }

@@ -15,6 +15,7 @@ import {
   createOidcVerifier,
   type OidcConfig,
   type OidcVerifier,
+  type OidcVerifyContext,
   parseOidcSettings,
 } from '../oidc.js';
 import { timingSafeEqual } from '../timing-safe.js';
@@ -82,7 +83,11 @@ function refuse(status: number, name: string, message: string): AuthResult {
   return { ok: false, response: Response.json({ error: { name, message } }, { status }) };
 }
 
-export async function authenticate(request: Request, env: WorldAuthEnv): Promise<AuthResult> {
+export async function authenticate(
+  request: Request,
+  env: WorldAuthEnv,
+  context?: OidcVerifyContext,
+): Promise<AuthResult> {
   let verifier: OidcVerifier | undefined;
   try {
     verifier = worldOidcVerifier(env);
@@ -99,7 +104,7 @@ export async function authenticate(request: Request, env: WorldAuthEnv): Promise
     if (env.WORLD_SECRET && (await timingSafeEqual(credential, env.WORLD_SECRET))) {
       return { ok: true };
     }
-    if (verifier && (await verifier(credential))) return { ok: true };
+    if (verifier && (await verifier(credential, context))) return { ok: true };
   }
   return refuse(401, 'Unauthorized', 'invalid or missing bearer credential');
 }

@@ -96,14 +96,18 @@ describe('internal Queue delivery', () => {
     },
   );
 
-  it('authenticates the consumer with QUEUE_DELIVERY_SECRET when it is set', async () => {
+  it('accepts QUEUE_DELIVERY_SECRET or WORLD_SECRET, so either worker can deploy first', async () => {
     const { env } = setup();
     env.QUEUE_DELIVERY_SECRET = 'delivery-secret';
-    await expect(deliverQueueMessage(env, 'secret', envelope, 1)).rejects.toThrow(/Unauthorized/);
+    expect(await deliverQueueMessage(env, 'secret', envelope, 1)).toEqual({ kind: 'complete' });
     expect(await deliverQueueMessage(env, 'delivery-secret', envelope, 1)).toEqual({
       kind: 'complete',
     });
+    await expect(deliverQueueMessage(env, 'neither', envelope, 1)).rejects.toThrow(
+      /Unauthorized Queue delivery/,
+    );
     delete env.WORLD_SECRET;
+    await expect(deliverQueueMessage(env, 'secret', envelope, 1)).rejects.toThrow(/Unauthorized/);
     expect(await deliverQueueMessage(env, 'delivery-secret', envelope, 1)).toEqual({
       kind: 'complete',
     });

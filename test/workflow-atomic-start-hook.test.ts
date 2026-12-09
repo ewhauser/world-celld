@@ -218,6 +218,17 @@ describe('celld atomic admission recovery', () => {
     });
   });
 
+  it('rejects World creation, instead of disabling capabilities, when the token source fails', async () => {
+    await expect(
+      createWorld({
+        fleetUrl: harness.url,
+        getToken: async () => {
+          throw new Error('token not written yet');
+        },
+      }),
+    ).rejects.toThrow(/token not written yet/);
+  });
+
   it('rejects World creation when the fleet refuses the secret', async () => {
     await expect(
       createWorld({ fleetUrl: harness.url, secret: 'wrong-secret' }),

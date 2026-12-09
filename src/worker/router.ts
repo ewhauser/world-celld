@@ -437,7 +437,12 @@ function streamResponse(body: Uint8Array): Response {
   });
 }
 
-export function createRouter(env: WorkerEnv) {
+/** The parts of a Worker's ExecutionContext the router uses. */
+export interface RouterContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+export function createRouter(env: WorkerEnv, ctx?: RouterContext) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const parts = url.pathname.split('/').filter(Boolean);
@@ -458,7 +463,11 @@ export function createRouter(env: WorkerEnv) {
       });
     }
 
-    const auth = await authenticate(request, env);
+    const auth = await authenticate(
+      request,
+      env,
+      ctx ? { waitUntil: (promise) => ctx.waitUntil(promise) } : undefined,
+    );
     if (!auth.ok) {
       return auth.response;
     }

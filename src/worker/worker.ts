@@ -6,7 +6,7 @@
 
 import { WorkerEntrypoint } from './do-base.js';
 import { deliverQueueMessage, type QueueDeliveryResult } from './queue-delivery.js';
-import { createRouter, type WorkerEnv } from './router.js';
+import { createRouter, type RouterContext, type WorkerEnv } from './router.js';
 import { runRetentionSweep, type RetentionSweepEnv } from './retention-sweep.js';
 import {
   createQueuePayloadStore,
@@ -43,13 +43,16 @@ async function scheduled(controller: ScheduledControllerLike, env: CelldWorkerEn
 }
 
 export default {
-  async fetch(request: Request, env: CelldWorkerEnv): Promise<Response> {
-    return createRouter({
-      ...env,
-      WORKFLOW_QUEUE_PAYLOADS: env.WORKFLOW_QUEUE_PAYLOADS
-        ? createQueuePayloadStore(env.WORKFLOW_QUEUE_PAYLOADS)
-        : undefined,
-    })(request);
+  async fetch(request: Request, env: CelldWorkerEnv, ctx?: RouterContext): Promise<Response> {
+    return createRouter(
+      {
+        ...env,
+        WORKFLOW_QUEUE_PAYLOADS: env.WORKFLOW_QUEUE_PAYLOADS
+          ? createQueuePayloadStore(env.WORKFLOW_QUEUE_PAYLOADS)
+          : undefined,
+      },
+      ctx,
+    )(request);
   },
   scheduled,
 };

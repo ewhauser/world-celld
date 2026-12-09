@@ -187,6 +187,35 @@ describe('OIDC verifier', () => {
     expect(fetchStub).toHaveBeenCalledTimes(2);
   });
 
+  it('refreshes stale keys in the background, never delaying a request on a hung issuer', async () => {
+    const time = clock();
+    let hang = false;
+    const healthy = issuerFetch();
+    const fetchStub = vi.fn<typeof fetch>(async (input, init) =>
+      hang ? await new Promise<Response>(() => undefined) : await healthy(input, init),
+    );
+    const verify = createOidcVerifier(
+      { ...CONFIG, jwksUrl: JWKS_URL },
+      {
+        fetch: fetchStub,
+        now: time.now,
+      },
+    );
+    await expect(verify(await token())).resolves.toBe(true);
+
+    hang = true;
+    time.advance(KEY_REFRESH_MS);
+    const waitUntil = vi.fn<(promise: Promise<unknown>) => void>();
+    const started = Date.now();
+    await expect(verify(await token(), { waitUntil })).resolves.toBe(true);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(fetchStub).toHaveBeenCalledTimes(2);
+    expect(waitUntil).toHaveBeenCalledOnce();
+    // Later requests share the refresh in flight instead of starting more.
+    await expect(verify(await token())).resolves.toBe(true);
+    expect(fetchStub).toHaveBeenCalledTimes(2);
+  });
+
   it('picks up a rotated key, refetching for unknown kids at most once per cooldown', async () => {
     const time = clock();
     let keys = [issuerJwk];

@@ -186,14 +186,16 @@ export async function readStreamChunks(
   url.searchParams.set('maxBytes', String(request.maxBytes));
   url.searchParams.set('waitMs', String(request.waitMs));
   const doFetch = transport.fetchImpl ?? fetch;
-  const credential = fleetAuthorization(transport);
-  const authorization = typeof credential === 'string' ? credential : await credential;
   let lastError: unknown;
   let maxChunks = request.maxChunks;
 
   for (let attempt = 1; attempt <= READ_ATTEMPTS; attempt++) {
     if (signal?.aborted) throw aborted(signal);
     if (attempt > 1) await delayMs(100 * attempt + Math.random() * 200, signal);
+    // Per attempt, like RPC calls. A secret resolves synchronously, so the
+    // request still starts in this tick and sees a caller's abort at once.
+    const credential = fleetAuthorization(transport);
+    const authorization = typeof credential === 'string' ? credential : await credential;
     let response: Response;
     try {
       response = await doFetch(url, {

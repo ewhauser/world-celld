@@ -17,7 +17,7 @@ import {
   resolveConfig,
 } from './config.js';
 import { createRemoteEnv } from './remote/namespaces.js';
-import { callFleetRoute, type RpcTransport } from './remote/rpc-client.js';
+import { callFleetRoute, fleetAuthorization, type RpcTransport } from './remote/rpc-client.js';
 import { createWorldTokenGetter } from './world-token.js';
 import { createQueue } from './queue.js';
 import { createStorage } from './storage.js';
@@ -234,6 +234,10 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
   }
 
   const transport = fleetTransport(resolved, resolved.fleetUrl);
+  // A token source that cannot produce a token is a configuration error (or
+  // a start before the token exists). Fail here: the probe below would take
+  // it for a fleet outage and run the World with its capabilities disabled.
+  await fleetAuthorization(transport);
   let active = false;
   let inBandFence = false;
   let eventFeed = false;

@@ -11,6 +11,7 @@ import {
   validateCallbackTokenUrl,
 } from '../src/worker/callback-token.js';
 import { createWorldTokenGetter } from '../src/world-token.js';
+import { createSharedRead, readBoundedText } from '../src/shared-read.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,6 +108,20 @@ describe('token cache', () => {
     await expect(get()).rejects.toThrow(message);
   });
 
+  it('raises a check failure on re-read instead of falling back to the cached token', async () => {
+    let audience = 'world-celld-rpc';
+    const get = createTokenCache('t', async () => jwt({ exp: NOW / 1000 + 3600, aud: audience }), {
+      now: clock,
+      check: () => {
+        if (audience !== 'world-celld-rpc') throw new Error('wrong audience');
+      },
+    });
+    await get();
+    audience = 'world-celld-callback';
+    now += TOKEN_REFRESH_MS;
+    await expect(get()).rejects.toThrow(/wrong audience/);
+  });
+
   it('refuses a token its check rejects', async () => {
     const get = createTokenCache('t', async () => jwt({ exp: NOW / 1000 + 3600 }), {
       now: clock,
@@ -115,6 +130,58 @@ describe('token cache', () => {
       },
     });
     await expect(get()).rejects.toThrow(/wrong audience/);
+  });
+});
+
+describe('shared reads', () => {
+  it('shares one read between callers', async () => {
+    const read = vi.fn<() => Promise<number>>().mockResolvedValue(7);
+    const shared = createSharedRead(read, 1_000, 'r');
+    await expect(Promise.all([shared(), shared()])).resolves.toEqual([7, 7]);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up on a read that never settles and starts a new one after the deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const read = vi
+        .fn<() => Promise<number>>()
+        .mockReturnValueOnce(new Promise<number>(() => undefined))
+        .mockResolvedValueOnce(9);
+      const shared = createSharedRead(read, 1_000, 'key read');
+      const first = shared().then(
+        () => 'settled',
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await first).toMatch(/key read did not finish in 1000 ms/);
+      await expect(shared()).resolves.toBe(9);
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses an oversized body while reading it, not after', async () => {
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled++;
+        controller.enqueue(new Uint8Array(1024));
+      },
+    });
+    await expect(readBoundedText(new Response(body), 4096, 'body')).rejects.toThrow(
+      /body exceeds 4096 bytes/,
+    );
+    expect(pulled).toBeLessThan(10);
+    await expect(
+      readBoundedText(
+        new Response('x', { headers: { 'content-length': '999999' } }),
+        4096,
+        'declared',
+      ),
+    ).rejects.toThrow(/declared exceeds/);
+    await expect(readBoundedText(new Response('hello'), 4096, 'ok')).resolves.toBe('hello');
   });
 });
 
@@ -142,6 +209,21 @@ describe('worker callback token source', () => {
       vi.fn<typeof fetch>().mockResolvedValue(new Response('x', { status: 503 })),
     );
     await expect(callbackToken(URL_A)).rejects.toThrow(/returned 503/);
+  });
+
+  it('reads its clock from resetCallbackTokenCache', async () => {
+    let now = Date.now();
+    resetCallbackTokenCache(() => now);
+    const fetchStub = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => new Response(jwt({ exp: Date.now() / 1000 + 3600 })));
+    vi.stubGlobal('fetch', fetchStub);
+    await callbackToken(URL_A);
+    await callbackToken(URL_A);
+    expect(fetchStub).toHaveBeenCalledTimes(1);
+    now += TOKEN_REFRESH_MS;
+    await callbackToken(URL_A);
+    expect(fetchStub).toHaveBeenCalledTimes(2);
   });
 
   it('refuses a callback token that carries the fleet RPC audience', async () => {

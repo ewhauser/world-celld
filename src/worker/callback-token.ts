@@ -8,6 +8,7 @@
  * the token is re-read often and never used past its own expiry.
  */
 import { unverifiedAudiences, validateSecureUrl } from '../oidc.js';
+import { readBoundedText } from '../shared-read.js';
 import { createTokenCache } from '../token-cache.js';
 
 const CALLBACK_TOKEN_FETCH_TIMEOUT_MS = 5_000;
@@ -28,30 +29,23 @@ async function readTokenUrl(url: string): Promise<string> {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(`world-celld: callback token source returned ${response.status}`);
   }
-  const text = await response.text();
-  if (text.length > MAX_CALLBACK_TOKEN_BYTES) {
-    throw new Error('world-celld: callback token exceeds 16 KiB');
-  }
-  return text;
+  return await readBoundedText(response, MAX_CALLBACK_TOKEN_BYTES, 'world-celld: callback token');
 }
 
 const caches = new Map<string, () => Promise<string>>();
+let clock: () => number = Date.now;
 
 /**
  * The current token from `url`. `rpcAudience` is the worker's own
  * WORLD_OIDC_AUDIENCE: a callback token carrying it could be replayed against
  * the fleet's RPC routes by any app it is sent to, so it is refused.
  */
-export function callbackToken(
-  url: string,
-  rpcAudience?: string,
-  now: () => number = Date.now,
-): Promise<string> {
+export function callbackToken(url: string, rpcAudience?: string): Promise<string> {
   const key = `${url}\n${rpcAudience ?? ''}`;
   let cache = caches.get(key);
   if (!cache) {
     cache = createTokenCache('world-celld: callback token', () => readTokenUrl(url), {
-      now,
+      now: () => clock(),
       check: (token) => {
         if (rpcAudience && unverifiedAudiences(token).includes(rpcAudience)) {
           throw new Error(
@@ -65,7 +59,8 @@ export function callbackToken(
   return cache();
 }
 
-/** Forget cached tokens (tests). */
-export function resetCallbackTokenCache(): void {
+/** Forget cached tokens, and set the clock every cache reads (tests). */
+export function resetCallbackTokenCache(now: () => number = Date.now): void {
   caches.clear();
+  clock = now;
 }

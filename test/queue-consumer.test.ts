@@ -42,6 +42,31 @@ describe('celld native Queue RPC consumer', () => {
     vi.restoreAllMocks();
   });
 
+  it('falls back to WORLD_SECRET when the primary refuses QUEUE_DELIVERY_SECRET', async () => {
+    const env = { ...consumerEnv(), QUEUE_DELIVERY_SECRET: 'delivery-secret' };
+    env.WORLD_SERVICE.deliver.mockImplementation(async (secret) => {
+      // A primary worker that predates QUEUE_DELIVERY_SECRET.
+      if (secret !== 'queue-secret') throw new Error('Unauthorized Queue delivery');
+      return { kind: 'complete' };
+    });
+    const message = nativeMessage();
+    await queueConsumer.queue({ messages: [message] }, env);
+    expect(env.WORLD_SERVICE.deliver.mock.calls.map(([secret]) => secret)).toEqual([
+      'delivery-secret',
+      'queue-secret',
+    ]);
+    expect(message.ack).toHaveBeenCalledOnce();
+  });
+
+  it('does not retry another credential after a failure that is not a refusal', async () => {
+    const env = { ...consumerEnv(), QUEUE_DELIVERY_SECRET: 'delivery-secret' };
+    env.WORLD_SERVICE.deliver.mockRejectedValue(new Error('connection reset'));
+    const message = nativeMessage();
+    await queueConsumer.queue({ messages: [message] }, env);
+    expect(env.WORLD_SERVICE.deliver).toHaveBeenCalledOnce();
+    expect(message.retry).toHaveBeenCalledOnce();
+  });
+
   it('acknowledges completion after an authenticated typed RPC call', async () => {
     const message = nativeMessage();
     const env = consumerEnv();

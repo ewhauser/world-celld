@@ -319,8 +319,9 @@ subject list is required: an issuer such as a Kubernetes cluster signs tokens
 for every workload it runs, and each workload chooses its own audience, so
 only the subject identifies the caller. Keys come from the issuer's
 `/.well-known/openid-configuration`, or from a JWKS URL when set, and are
-refreshed every 10 minutes. A failed refresh keeps the cached keys in use, so
-a short issuer outage does not refuse valid tokens. Failed key reads back off
+refreshed every 10 minutes, in the background: a request the cached keys can
+verify never waits for the issuer. A failed refresh keeps the cached keys in
+use, so a short issuer outage does not refuse valid tokens. Failed key reads back off
 for 5 seconds, and refetches for an unknown key ID happen at most every 30
 seconds, so forged tokens cannot drive traffic to the issuer. A refused
 request gets a 401 before its body is read. Set `WORKFLOW_DEBUG=1` on the app
@@ -343,7 +344,9 @@ sent to one app cannot be replayed to another.
   `getToken: () => Promise<string>` for any other platform's workload
   identity (a metadata server, SPIFFE, CI OIDC). With a token source, the app
   needs no `CELLD_WORLD_SECRET` and sends no secret; `getToken` takes
-  precedence over `tokenFile`.
+  precedence over `tokenFile`. `createWorld` reads the token before it
+  starts, and fails if it cannot. A token that carries the callback audience
+  is refused at once, not only when the previous token expires.
 - On the primary worker, set `vars.WORLD_OIDC_ISSUER`,
   `vars.WORLD_OIDC_AUDIENCE`, and `vars.WORLD_OIDC_SUBJECTS` (comma-separated
   or a JSON array), and optionally `vars.WORLD_OIDC_JWKS_URL`. The RPC and
@@ -354,7 +357,9 @@ The Queue consumer also authenticates to the primary worker, over its internal
 service binding. It uses `WORLD_SECRET` by default. To leave `WORLD_SECRET`
 empty, set `vars.QUEUE_DELIVERY_SECRET` to the same value in both worker
 configs. That secret stays inside the fleet's deployment configs and is never
-given to an app.
+given to an app. While both are set, the primary worker accepts either one,
+and the consumer falls back to `WORLD_SECRET` if the primary refuses
+`QUEUE_DELIVERY_SECRET`, so the two workers can be redeployed in either order.
 
 #### Fleet → app
 

@@ -29,7 +29,6 @@ function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** The `Authorization` header value for a fleet request. */
 /**
  * The Authorization header for a fleet call. A secret resolves synchronously,
  * so secret-authenticated calls start their request in the same tick as
@@ -89,13 +88,13 @@ export async function callFleetRoute<T>(
   const url = `${transport.fleetUrl.replace(/\/$/, '')}${path}`;
   const attempts = opts?.idempotent ? FLEET_IDEMPOTENT_ATTEMPTS : 1;
   const timeoutMs = resolveFleetTimeoutMs(transport);
-  const authorization = await fleetAuthorization(transport);
-
   let lastError: unknown;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     if (attempt > 1) {
       await delayMs(100 * attempt + Math.random() * 200);
     }
+    // Per attempt: retries can outlast a token read before the first one.
+    const authorization = await fleetAuthorization(transport);
     let response: Response;
     try {
       response = await doFetch(url, {

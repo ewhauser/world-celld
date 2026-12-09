@@ -286,6 +286,32 @@ describe('remote RPC client regressions', () => {
     ]);
   });
 
+  it('reads the token again for each retry attempt', async () => {
+    vi.useFakeTimers();
+    const fetchImpl = vi
+      .fn<typeof fetch>(async () => rpcResponse({ ok: true, value: null }))
+      .mockRejectedValueOnce(new TypeError('connection reset'));
+    let reads = 0;
+    const getToken = async () => `token.${++reads}.value`;
+    const outcome = callDO(
+      { fleetUrl: 'http://fleet.test', getToken, fetchImpl },
+      'runs',
+      'run',
+      'getRun',
+      [],
+      {
+        idempotent: true,
+      },
+    );
+    await vi.runAllTimersAsync();
+    await outcome;
+    const headers = fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers));
+    expect(headers.map((h) => h.get('authorization'))).toEqual([
+      'Bearer token.1.value',
+      'Bearer token.2.value',
+    ]);
+  });
+
   it('fails a call, without sending it, when the token source fails', async () => {
     const fetchImpl = vi.fn<typeof fetch>();
     const transport = {
