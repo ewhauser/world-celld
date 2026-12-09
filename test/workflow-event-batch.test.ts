@@ -275,6 +275,24 @@ describe.each(worlds)('events.createBatch (%s)', (_name, getStore) => {
     expect(result.allocated).toBe(1);
   });
 
+  it('refuses an out-of-band wait_completed on a spec 9 run, as the single write does', async () => {
+    const events = getEvents();
+    const runId = await startedRun(events);
+    await events.createBatch!(runId, batch(waitCreated('nap')), inBand(2, 2));
+    const completed = {
+      eventType: 'wait_completed',
+      correlationId: 'nap',
+      specVersion: SPEC,
+    } as const;
+    const outOfBand = await events.createBatch!(runId, batch(completed, stepCreated('after')));
+    expect(outOfBand.results.map((item) => [item.status, item.error])).toEqual([
+      [409, 'wait-completion-in-band-only'],
+      [200, undefined],
+    ]);
+    const inBandResult = await events.createBatch!(runId, batch(completed), inBand(3, 4));
+    expect(inBandResult.results.map((item) => item.status)).toEqual([200]);
+  });
+
   it('allocates nothing when every item is refused', async () => {
     const events = getEvents();
     const runId = await startedRun(events);

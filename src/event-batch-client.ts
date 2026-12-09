@@ -30,6 +30,7 @@ import { compact } from './util.js';
 const ITEM_FAILURE_STATUS: Record<ApplyEventBatchItemErrorCode, number> = {
   ENTITY_CONFLICT: 409,
   BATCH_EARLIER_ITEM_FAILED: 409,
+  WAIT_COMPLETION_IN_BAND_ONLY: 409,
   TOO_EARLY: 425,
   RUN_EXPIRED: 410,
   RUN_NOT_FOUND: 404,
