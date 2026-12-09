@@ -46,6 +46,12 @@ import {
   WAIT_KEY_PREFIX,
 } from '../../apply-event.js';
 import {
+  applyEventBatch,
+  type ApplyEventBatchOutcome,
+  type ApplyEventBatchRequest,
+  parseApplyEventBatchRequest,
+} from '../../apply-event-batch.js';
+import {
   CLEANUP_RECORD_KEY,
   type CleanupRecord,
   cleanupFromTombstone,
@@ -460,6 +466,41 @@ export class WorkflowRunDO extends DurableObject {
       }
       return finalizeEventPage(storeFrom(txn), outcome, request.params);
     });
+  }
+
+  /**
+   * `events.createBatch`: apply an ordered batch of step and wait events in
+   * one transaction, behind one in-band fence check for the whole block (see
+   * apply-event-batch.ts). Items are not atomic with each other; the
+   * transaction is, so a thrown error leaves nothing behind.
+   */
+  async applyEventBatch(request: ApplyEventBatchRequest): Promise<ApplyEventBatchOutcome> {
+    request = parseApplyEventBatchRequest(request);
+    if (this.ctx.id.name !== undefined && request.runId !== this.ctx.id.name) {
+      throw new TypeError(
+        `applyEventBatch runId "${request.runId}" does not match durable object "${this.ctx.id.name}"`,
+      );
+    }
+    const outcome = await this.ctx.storage.transaction(async (txn) => {
+      const now = new Date(this.now());
+      const retention = await this.retentionState(txn, now.getTime(), { withEventSequence: true });
+      if (retention.tombstone) {
+        return {
+          ok: false as const,
+          code: 'RUN_EXPIRED' as const,
+          message: `Workflow run "${request.runId}" expired at ${retention.tombstone.expiredAt.toISOString()}`,
+        };
+      }
+      const store = storeFrom(txn);
+      const applied = await applyEventBatch(store, request, now, retention.counters);
+      // A batch whose every item was refused leaves the counters as they
+      // were, and its transaction read-only.
+      await persistEventLogCounters(store, retention.counters, applied.counters);
+      return applied.outcome;
+    });
+    // After the commit, never inside it: a woken feed read must see the events.
+    if (outcome.ok && outcome.results.some((item) => item.ok)) this.wakeEventWaiters();
+    return outcome;
   }
 
   /**
