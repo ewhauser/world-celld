@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.12.0 (2026-12-09)
+
+## What's Changed
+* feat: authenticate flow-route deliveries with a callback secret and declare queueAuthMode by @ewhauser in https://github.com/ewhauser/world-celld/pull/116
+* feat!: upgrade to Workflow 5.8 and create spec 9 single-orchestrator runs by @ewhauser in https://github.com/ewhauser/world-celld/pull/119
+* feat: live event feed (events.subscribe) for spec 9 runs by @ewhauser in https://github.com/ewhauser/world-celld/pull/118
+* fix: refuse out-of-band wait_completed on spec 9 runs and update to Workflow 5.9.2 by @ewhauser in https://github.com/ewhauser/world-celld/pull/120
+* feat: runs.waitForTerminalStatus long poll for run.returnValue by @ewhauser in https://github.com/ewhauser/world-celld/pull/122
+* feat: events.createBatch writes a suspension's step and wait events in one fenced run-cell call by @ewhauser in https://github.com/ewhauser/world-celld/pull/123
+* feat: batched Queue sends (Queue.queueBatch) over a send-batch worker route by @ewhauser in https://github.com/ewhauser/world-celld/pull/124
+* feat: workload identity (OIDC) for app ↔ fleet auth, both directions by @ewhauser in https://github.com/ewhauser/world-celld/pull/121
+
+
+**Full Changelog**: https://github.com/ewhauser/world-celld/compare/v0.11.0...v0.12.0
+
 ## 0.11.0 (2026-11-22)
 
 ## What's Changed
