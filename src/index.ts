@@ -132,6 +132,7 @@ export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
     runRetentionMs: resolved.runRetentionMs,
     maxEventFeeds: resolved.maxEventFeeds,
     eventFeedWaitMs: resolved.eventFeedWaitMs,
+    runStatusWaitMs: resolved.runStatusWaitMs,
   });
 
   const queue = createQueue({
@@ -236,15 +237,21 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
   let active = false;
   let inBandFence = false;
   let eventFeed = false;
+  let eventBatch = false;
+  let runStatusWait = false;
   try {
     const capability = await callFleetRoute<{
       active?: boolean;
       inBandFence?: boolean;
       eventFeed?: boolean;
+      eventBatch?: boolean;
+      runStatusWait?: boolean;
     } | null>(transport, '/v1/index/hooks/start-capability', [], { idempotent: true });
     active = capability?.active === true;
     inBandFence = capability?.inBandFence === true;
     eventFeed = capability?.eventFeed === true;
+    eventBatch = capability?.eventBatch === true;
+    runStatusWait = capability?.runStatusWait === true;
   } catch (error) {
     const status = (error as { status?: unknown }).status;
     // A rejected credential is a configuration error; every later call would fail too.
@@ -261,6 +268,6 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
   }
   return createCelldWorld({
     ...config,
-    env: createRemoteEnv(transport, active, { inBandFence, eventFeed }),
+    env: createRemoteEnv(transport, active, { inBandFence, eventFeed, eventBatch, runStatusWait }),
   });
 }

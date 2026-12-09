@@ -46,6 +46,12 @@ import {
   WAIT_KEY_PREFIX,
 } from '../../apply-event.js';
 import {
+  applyEventBatch,
+  type ApplyEventBatchOutcome,
+  type ApplyEventBatchRequest,
+  parseApplyEventBatchRequest,
+} from '../../apply-event-batch.js';
+import {
   CLEANUP_RECORD_KEY,
   type CleanupRecord,
   cleanupFromTombstone,
@@ -76,6 +82,11 @@ import {
   MAX_EVENT_FEED_WAITERS_PER_RUN,
   validateEventFeedRequest,
 } from '../../event-feed-protocol.js';
+import {
+  MAX_RUN_STATUS_WAITERS_PER_RUN,
+  type RunStatusWaitRequest,
+  validateRunStatusWaitRequest,
+} from '../../run-status-wait-protocol.js';
 import { isNonNegativeSafeInteger, isPositiveSafeInteger, isRecord } from '../../validation.js';
 import {
   QUEUE_PAYLOAD_REGISTRY_PREFIX,
@@ -289,10 +300,12 @@ interface QueuePayloadOrphanState extends QueuePayloadOrphan {
  * at publication time and serialize its deliveries until completion.
  */
 export class WorkflowRunDO extends DurableObject {
-  /** Bumped after every commit that may have appended events. */
+  /** Bumped after every commit that may have appended events or ended the run. */
   private eventVersion = 0;
   /** Live feed reads waiting for the next commit (`waitForEvents`). */
   private readonly eventWaiters = new Set<() => void>();
+  /** Reads waiting for the run to end (`waitForTerminalRun`). */
+  private readonly runStatusWaiters = new Set<() => void>();
 
   private now(): number {
     const clock = (this.env as WorkflowRunDOEnv)?.clock;
@@ -460,6 +473,41 @@ export class WorkflowRunDO extends DurableObject {
       }
       return finalizeEventPage(storeFrom(txn), outcome, request.params);
     });
+  }
+
+  /**
+   * `events.createBatch`: apply an ordered batch of step and wait events in
+   * one transaction, behind one in-band fence check for the whole block (see
+   * apply-event-batch.ts). Items are not atomic with each other; the
+   * transaction is, so a thrown error leaves nothing behind.
+   */
+  async applyEventBatch(request: ApplyEventBatchRequest): Promise<ApplyEventBatchOutcome> {
+    request = parseApplyEventBatchRequest(request);
+    if (this.ctx.id.name !== undefined && request.runId !== this.ctx.id.name) {
+      throw new TypeError(
+        `applyEventBatch runId "${request.runId}" does not match durable object "${this.ctx.id.name}"`,
+      );
+    }
+    const outcome = await this.ctx.storage.transaction(async (txn) => {
+      const now = new Date(this.now());
+      const retention = await this.retentionState(txn, now.getTime(), { withEventSequence: true });
+      if (retention.tombstone) {
+        return {
+          ok: false as const,
+          code: 'RUN_EXPIRED' as const,
+          message: `Workflow run "${request.runId}" expired at ${retention.tombstone.expiredAt.toISOString()}`,
+        };
+      }
+      const store = storeFrom(txn);
+      const applied = await applyEventBatch(store, request, now, retention.counters);
+      // A batch whose every item was refused leaves the counters as they
+      // were, and its transaction read-only.
+      await persistEventLogCounters(store, retention.counters, applied.counters);
+      return applied.outcome;
+    });
+    // After the commit, never inside it: a woken feed read must see the events.
+    if (outcome.ok && outcome.results.some((item) => item.ok)) this.wakeEventWaiters();
+    return outcome;
   }
 
   /**
@@ -763,18 +811,58 @@ export class WorkflowRunDO extends DurableObject {
     });
   }
 
+  /**
+   * `runs.waitForTerminalStatus`: the run entity once its status is
+   * terminal, or its latest snapshot when `waitMs` runs out. The run's status
+   * changes only in this cell, so every commit wakes the wait, which re-reads
+   * the run; a lost wake costs at most the rest of `waitMs`, never a hang.
+   * Past the per-cell cap it answers with the snapshot at once. Aborted with
+   * the caller's request.
+   */
+  async waitForTerminalRun(
+    request: RunStatusWaitRequest,
+    signal?: AbortSignal,
+  ): Promise<RunReadOutcome<WorkflowRun | null>> {
+    request = validateRunStatusWaitRequest(request);
+    const deadline = Date.now() + request.waitMs;
+    for (;;) {
+      // Observed before the read, as in waitForEvents.
+      const observed = this.eventVersion;
+      const run = await this.getRun();
+      if (!run.ok || run.value === null || isTerminalWorkflowRunStatus(run.value.status)) {
+        return run;
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return run;
+      if (this.eventVersion === observed) {
+        if (this.runStatusWaiters.size >= MAX_RUN_STATUS_WAITERS_PER_RUN) return run;
+        await this.waitForCommit(this.runStatusWaiters, remainingMs, signal);
+      }
+    }
+  }
+
+  /** Wakes every wait on this cell; call after a commit, never inside it. */
   private wakeEventWaiters(): void {
     this.eventVersion += 1;
     for (const wake of Array.from(this.eventWaiters)) wake();
+    for (const wake of Array.from(this.runStatusWaiters)) wake();
+  }
+
+  private waitForEventCommit(waitMs: number, signal?: AbortSignal): Promise<void> {
+    return this.waitForCommit(this.eventWaiters, waitMs, signal);
   }
 
   /** Resolves on the next commit or after `waitMs`; rejects on abort. */
-  private waitForEventCommit(waitMs: number, signal?: AbortSignal): Promise<void> {
+  private waitForCommit(
+    waiters: Set<() => void>,
+    waitMs: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (signal?.aborted) return Promise.reject(abortReason(signal));
     return new Promise<void>((resolve, reject) => {
       const finish = (error?: unknown) => {
         clearTimeout(timer);
-        this.eventWaiters.delete(wake);
+        waiters.delete(wake);
         signal?.removeEventListener('abort', onAbort);
         if (error === undefined) resolve();
         else reject(error);
@@ -782,7 +870,7 @@ export class WorkflowRunDO extends DurableObject {
       const wake = () => finish();
       const onAbort = () => finish(abortReason(signal!));
       const timer = setTimeout(wake, waitMs);
-      this.eventWaiters.add(wake);
+      waiters.add(wake);
       signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
@@ -904,6 +992,8 @@ export class WorkflowRunDO extends DurableObject {
         cleanup,
       } satisfies EnforceRetentionResult;
     });
+    // An expired run ends its waits: their re-read reports the expiry.
+    if (result.state === 'expired') this.wakeEventWaiters();
 
     // Remove the discovery index before returning when possible. The
     // remaining stream/queue/payload pages continue through the run's alarm.
@@ -939,6 +1029,7 @@ export class WorkflowRunDO extends DurableObject {
       });
       await txn.setAlarm(this.now() + 1);
     });
+    this.wakeEventWaiters();
     await this.executeScheduledCleanupPage();
     return this.getCleanupStatus();
   }

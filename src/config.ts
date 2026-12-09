@@ -3,6 +3,7 @@ import type { StreamDONamespace } from './streamer.js';
 import type { CelldQueueProducer } from './queue.js';
 import { MAX_STREAM_LONG_POLL_MS } from './stream-protocol.js';
 import { MAX_EVENT_FEED_WAIT_MS } from './event-feed-protocol.js';
+import { MAX_RUN_STATUS_WAIT_MS } from './run-status-wait-protocol.js';
 import type { WorkflowIndex } from './indexes.js';
 import { MAX_FLEET_RPC_TIMEOUT_MS } from './lifecycle.js';
 import { boundedIntegerOption, strictIntegerSetting } from './validation.js';
@@ -144,6 +145,8 @@ export interface ResolvedCelldConfig {
   maxEventFeeds: number;
   /** Duration of one idle live event feed read, below rpcTimeoutMs. */
   eventFeedWaitMs: number;
+  /** Longest one run status wait holds the run cell, below rpcTimeoutMs. */
+  runStatusWaitMs: number;
 }
 
 export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
@@ -223,5 +226,6 @@ export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
     rpcTimeoutMs,
     maxEventFeeds,
     eventFeedWaitMs: Math.min(MAX_EVENT_FEED_WAIT_MS, Math.max(1, rpcTimeoutMs - 1_000)),
+    runStatusWaitMs: Math.min(MAX_RUN_STATUS_WAIT_MS, Math.max(1, rpcTimeoutMs - 1_000)),
   };
 }
