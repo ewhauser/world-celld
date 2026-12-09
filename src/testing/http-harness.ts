@@ -48,6 +48,23 @@ export interface HarnessOptions {
    * delivery as `x-workflow-callback-secret`.
    */
   callbackSecret?: string;
+  /**
+   * The worker's WORKFLOW_CALLBACK_TOKEN_URL var: where the Queue consumer
+   * reads the OIDC token it sends as `Authorization: Bearer`.
+   */
+  callbackTokenUrl?: string;
+  /** The worker's WORLD_OIDC_* vars: verify app tokens on the RPC routes. */
+  worldOidc?: {
+    issuer: string;
+    audience: string;
+    /** Comma-separated, or a JSON array. */
+    subjects: string;
+    jwksUrl?: string;
+    /** JWKS JSON. */
+    jwks?: string;
+  };
+  /** The workers' QUEUE_DELIVERY_SECRET var. Default: `secret`. */
+  queueDeliverySecret?: string;
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -108,6 +125,13 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     WORKFLOW_QUEUE_PAYLOADS: createQueuePayloadStore(queuePayloadBucket),
     WORLD_SECRET: options.secret,
     WORKFLOW_CALLBACK_SECRET: options.callbackSecret,
+    WORKFLOW_CALLBACK_TOKEN_URL: options.callbackTokenUrl,
+    QUEUE_DELIVERY_SECRET: options.queueDeliverySecret,
+    WORLD_OIDC_ISSUER: options.worldOidc?.issuer,
+    WORLD_OIDC_AUDIENCE: options.worldOidc?.audience,
+    WORLD_OIDC_SUBJECTS: options.worldOidc?.subjects,
+    WORLD_OIDC_JWKS_URL: options.worldOidc?.jwksUrl,
+    WORLD_OIDC_JWKS: options.worldOidc?.jwks,
   };
 
   const router = createRouter(env);

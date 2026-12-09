@@ -6,10 +6,12 @@ import {
   parseQueueSuspension,
   QUEUE_CLAIM_STALE_MS,
   queueOrphanName,
+  UNAUTHORIZED_QUEUE_DELIVERY,
   validateNativeQueueEnvelope,
 } from '../queue-protocol.js';
 import { queueDelayDeadline } from '../validation.js';
 import { timingSafeEqual } from './auth.js';
+import { callbackToken, validateCallbackTokenUrl } from './callback-token.js';
 import { deliveryQueueClaim } from './queue-claims.js';
 import type { QueueRunStub, WorkerEnv } from './router.js';
 import { configuredDeploymentUrl, parseDeploymentUrls } from '../deployment-routing.js';
@@ -32,7 +34,10 @@ export type QueueDeliveryEnv = Pick<
   | 'WORKFLOW_DB'
   | 'WORKFLOW_QUEUE_PAYLOADS'
   | 'WORLD_SECRET'
+  | 'QUEUE_DELIVERY_SECRET'
+  | 'WORLD_OIDC_AUDIENCE'
   | 'WORKFLOW_CALLBACK_SECRET'
+  | 'WORKFLOW_CALLBACK_TOKEN_URL'
   | 'WORKFLOW_DEPLOYMENT_URLS'
 >;
 
@@ -74,6 +79,14 @@ async function readResponseText(response: Response): Promise<string> {
   }
 }
 
+async function deliveryCredentialAccepted(secret: unknown, accepted: string[]): Promise<boolean> {
+  if (typeof secret !== 'string' || !secret) return false;
+  for (const value of accepted) {
+    if (await timingSafeEqual(secret, value)) return true;
+  }
+  return false;
+}
+
 /** Validate at the service boundary; callers cannot bypass auth via RPC. */
 export async function deliverQueueMessage(
   env: QueueDeliveryEnv,
@@ -82,10 +95,21 @@ export async function deliverQueueMessage(
   attempt: unknown,
   deliveryCount?: unknown,
 ): Promise<QueueDeliveryResult> {
-  if (!env.WORLD_SECRET) throw new Error('WORLD_SECRET is not configured');
-  if (typeof secret !== 'string' || !secret || !(await timingSafeEqual(secret, env.WORLD_SECRET))) {
-    throw new Error('Unauthorized Queue delivery');
+  // The consumer's credential for this internal hop: QUEUE_DELIVERY_SECRET
+  // lets WORLD_SECRET stay empty when the RPC routes run on OIDC alone. Both
+  // are accepted, so the two workers can be redeployed in either order while
+  // QUEUE_DELIVERY_SECRET is introduced.
+  const accepted = [env.QUEUE_DELIVERY_SECRET, env.WORLD_SECRET].filter(
+    (value): value is string => typeof value === 'string' && value.length > 0,
+  );
+  if (accepted.length === 0) {
+    throw new Error('QUEUE_DELIVERY_SECRET (or WORLD_SECRET) is not configured');
   }
+  if (!(await deliveryCredentialAccepted(secret, accepted))) {
+    throw new Error(UNAUTHORIZED_QUEUE_DELIVERY);
+  }
+  // A malformed token source is a configuration error: refuse before claiming.
+  if (env.WORKFLOW_CALLBACK_TOKEN_URL) validateCallbackTokenUrl(env.WORKFLOW_CALLBACK_TOKEN_URL);
   const envelope = validateNativeQueueEnvelope(input);
   if (!Number.isSafeInteger(attempt) || (attempt as number) < 1) {
     throw new TypeError('queue delivery attempt must be a positive safe integer');
@@ -261,9 +285,25 @@ export async function deliverQueueMessage(
       if (env.WORKFLOW_CALLBACK_SECRET) {
         headers[CALLBACK_SECRET_HEADER] = env.WORKFLOW_CALLBACK_SECRET;
       }
+      if (env.WORKFLOW_CALLBACK_TOKEN_URL) {
+        // Read per attempt (it is cached): a long re-run chain outlives a token.
+        // No token means no delivery: the error below leaves it for a retry.
+        headers.authorization = `Bearer ${await callbackToken(
+          env.WORKFLOW_CALLBACK_TOKEN_URL,
+          env.WORLD_OIDC_AUDIENCE,
+        )}`;
+      }
       const callback = await fetch(
         `${targetBaseUrl.replace(/\/$/, '')}/.well-known/workflow/v1/flow`,
-        { method: 'POST', headers, body, signal: AbortSignal.timeout(QUEUE_CALLBACK_TIMEOUT_MS) },
+        {
+          method: 'POST',
+          headers,
+          body,
+          // A redirect would carry the credentials to another origin: treat it
+          // as a failed delivery instead of following it.
+          redirect: 'manual',
+          signal: AbortSignal.timeout(QUEUE_CALLBACK_TIMEOUT_MS),
+        },
       );
       if (
         callback.ok ||

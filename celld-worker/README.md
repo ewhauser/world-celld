@@ -13,7 +13,9 @@ payload bodies stored in the fleet's object store.
 Copy this directory and the companion Queue consumer out of `node_modules` so
 `celld deploy` can bundle them. Deploy the consumer first and this primary
 worker last. Before deploying, set `vars.WORLD_SECRET` in both copied
-Wrangler configs to the same secret from your secret manager. Keep those
+Wrangler configs to the same secret from your secret manager, or configure
+workload identity (`vars.WORLD_OIDC_*`, plus `vars.QUEUE_DELIVERY_SECRET` in
+both configs) as described in the package README. Keep those
 private deployment copies out of source control; celld stores their variables
 in the fleet bucket. Stop the whole old fleet before starting v0.6.0 nodes:
 
@@ -33,8 +35,8 @@ Requirements:
 - celld v0.6.0 (the currently tested runtime baseline).
 - `esbuild` on PATH (celld shells out to it).
 - A bucket with conditional-write support (celld's fencing requirement).
-- `WORLD_SECRET` set in the deployment config (`vars.WORLD_SECRET`) —
-  the router fails closed with 503 while it is empty.
+- `WORLD_SECRET` or `WORLD_OIDC_*` set in the deployment config — the router
+  fails closed with 503 while neither is configured.
 
 Queue payloads do not require another provider or another set of credentials.
 celld maps the `WORKFLOW_QUEUE_PAYLOADS` binding into the fleet bucket under

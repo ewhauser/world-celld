@@ -32,6 +32,13 @@ import { monotonicFactory } from 'ulid';
 import { debug } from './util.js';
 import { timingSafeEqual } from './timing-safe.js';
 import {
+  bearerToken,
+  type CallbackOidcConfig,
+  type CallbackTokenVerifier,
+  createCallbackTokenVerifier,
+  validateCallbackOidcConfig,
+} from './callback-oidc.js';
+import {
   CALLBACK_SECRET_HEADER,
   DELIVERY_COUNT_HEADER,
   INVOCATION_STARTED_AT_HEADER,
@@ -171,6 +178,16 @@ export interface CelldQueueConfig {
    * unauthenticated and `queueAuthMode` undeclared. An empty string is unset.
    */
   callbackSecret?: string;
+  /**
+   * Workload identity for deliveries: the fleet presents an OIDC token
+   * (`Authorization: Bearer`, from the worker's WORKFLOW_CALLBACK_TOKEN_URL)
+   * that `createQueueHandler` verifies against this issuer, audience, and
+   * subject allow-list. With `callbackSecret` also set, either one is
+   * accepted. Either one makes the queue declare `queueAuthMode: 'skip'`.
+   */
+  callbackOidc?: CallbackOidcConfig;
+  /** Overrides the token verifier built from `callbackOidc` (tests). */
+  callbackTokenVerifier?: CallbackTokenVerifier;
 }
 
 interface PumpEnvelope {
@@ -442,6 +459,37 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
     throw new TypeError('world-celld queue callbackSecret must be a string');
   }
   const callbackSecret = config.callbackSecret || undefined;
+  const callbackOidc =
+    config.callbackOidc === undefined ? undefined : validateCallbackOidcConfig(config.callbackOidc);
+  const verifyCallbackToken =
+    config.callbackTokenVerifier ??
+    (callbackOidc ? createCallbackTokenVerifier(callbackOidc) : undefined);
+  // The in-process test pump cannot mint a workload identity token. With
+  // OIDC alone it sends a random per-process secret instead, which never
+  // leaves this process and which only this queue's handler accepts, and
+  // only in test mode: a production flow route accepts nothing but tokens.
+  const pumpOnlySecret =
+    callbackSecret === undefined && verifyCallbackToken
+      ? Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
+          byte.toString(16).padStart(2, '0'),
+        ).join('')
+      : undefined;
+  const pumpSecret = callbackSecret ?? pumpOnlySecret;
+  const authenticatesDeliveries = callbackSecret !== undefined || verifyCallbackToken !== undefined;
+  async function deliveryAuthorized(req: Request): Promise<boolean> {
+    const presentedSecret = req.headers.get(CALLBACK_SECRET_HEADER);
+    const acceptedSecret = callbackSecret ?? (isTestMode() ? pumpOnlySecret : undefined);
+    if (
+      acceptedSecret &&
+      presentedSecret &&
+      (await timingSafeEqual(presentedSecret, acceptedSecret))
+    ) {
+      return true;
+    }
+    if (!verifyCallbackToken) return false;
+    const token = bearerToken(req.headers.get('authorization'));
+    return token !== undefined && (await verifyCallbackToken(token));
+  }
   const deploymentUrls =
     config.deploymentUrls === undefined ? undefined : validateDeploymentUrls(config.deploymentUrls);
   if (!env?.WORKFLOW_QUEUE) {
@@ -476,7 +524,7 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
     }
     return await lookup;
   }
-  const testPump = createTestPump({ ...config, callbackSecret });
+  const testPump = createTestPump({ ...config, callbackSecret: pumpSecret });
 
   /**
    * Validates a message and resolves the deployment it goes to. Throws what
@@ -598,11 +646,11 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
   return {
     // The runtime's own check ('loopback') needs a key shared through a local
     // data directory, which the fleet's Queue consumer does not have. With a
-    // callback secret the handler below authenticates every delivery itself,
-    // so the runtime is told to skip its check. Without one nothing
+    // callback secret or OIDC the handler below authenticates every delivery
+    // itself, so the runtime is told to skip its check. Without either nothing
     // authenticates the route, so no mode is declared and the runtime keeps
     // warning about it.
-    ...(callbackSecret ? { queueAuthMode: 'skip' as const } : {}),
+    ...(authenticatesDeliveries ? { queueAuthMode: 'skip' as const } : {}),
 
     async queue(queueName, message, opts) {
       parseQueueName(queueName);
@@ -731,13 +779,10 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
         // Authenticate before looking at anything else the sender controls:
         // a refused request is never parsed and never reaches the handler.
         // 401 is not a permanent status, so a sender holding a stale secret
-        // keeps retrying rather than dropping the message.
-        if (callbackSecret) {
-          const presented = req.headers.get(CALLBACK_SECRET_HEADER);
-          if (!presented || !(await timingSafeEqual(presented, callbackSecret))) {
-            await req.body?.cancel().catch(() => undefined);
-            return Response.json({ error: 'Unauthorized queue delivery' }, { status: 401 });
-          }
+        // or an expired token keeps retrying rather than dropping the message.
+        if (authenticatesDeliveries && !(await deliveryAuthorized(req))) {
+          await req.body?.cancel().catch(() => undefined);
+          return Response.json({ error: 'Unauthorized queue delivery' }, { status: 401 });
         }
         if (req.method !== 'POST') {
           return Response.json({ error: 'Expected POST' }, { status: 405 });

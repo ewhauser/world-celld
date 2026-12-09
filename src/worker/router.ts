@@ -48,7 +48,7 @@ import {
 } from '../stream-protocol.js';
 import { validateEventFeedRequest } from '../event-feed-protocol.js';
 import { validateRunStatusWaitRequest } from '../run-status-wait-protocol.js';
-import { authenticate } from './auth.js';
+import { authenticate, type WorldAuthEnv } from './auth.js';
 import { INDEX_OPERATIONS, type IndexOperation, validateIndexRequest } from './index-validation.js';
 import {
   MAX_QUEUE_BATCH_MESSAGES,
@@ -165,7 +165,7 @@ export interface QueueRunStub {
   }): Promise<void>;
 }
 
-export interface WorkerEnv {
+export interface WorkerEnv extends WorldAuthEnv {
   WORKFLOW_DB: DONamespaceLike;
   WORKFLOW_STREAMS: DONamespaceLike;
   WORKFLOW_RUN_CATALOG: DONamespaceLike;
@@ -173,8 +173,19 @@ export interface WorkerEnv {
   WORKFLOW_HOOK_IDS: DONamespaceLike;
   WORKFLOW_QUEUE: NativeQueueBindingLike;
   WORKFLOW_QUEUE_PAYLOADS?: QueuePayloadStore;
-  WORLD_SECRET?: string;
+  /**
+   * Shared by the Queue consumer and this worker for the internal delivery
+   * RPC (QueueDeliveryRpc). Default: WORLD_SECRET. Set it to run the RPC
+   * routes on WORLD_OIDC_* alone, with WORLD_SECRET empty.
+   */
+  QUEUE_DELIVERY_SECRET?: string;
   WORKFLOW_CALLBACK_SECRET?: string;
+  /**
+   * HTTP source of the workload identity token (an OIDC JWT) sent with every
+   * Queue delivery as `Authorization: Bearer`; apps verify it with
+   * CELLD_CALLBACK_OIDC_*.
+   */
+  WORKFLOW_CALLBACK_TOKEN_URL?: string;
   WORKFLOW_DEPLOYMENT_URLS?: string;
   WORKFLOW_RETENTION_MS?: string | number;
   WORKFLOW_RETENTION_BATCH_SIZE?: string | number;
@@ -426,7 +437,12 @@ function streamResponse(body: Uint8Array): Response {
   });
 }
 
-export function createRouter(env: WorkerEnv) {
+/** The parts of a Worker's ExecutionContext the router uses. */
+export interface RouterContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+export function createRouter(env: WorkerEnv, ctx?: RouterContext) {
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const parts = url.pathname.split('/').filter(Boolean);
@@ -447,7 +463,11 @@ export function createRouter(env: WorkerEnv) {
       });
     }
 
-    const auth = await authenticate(request, env.WORLD_SECRET);
+    const auth = await authenticate(
+      request,
+      env,
+      ctx ? { waitUntil: (promise) => ctx.waitUntil(promise) } : undefined,
+    );
     if (!auth.ok) {
       return auth.response;
     }

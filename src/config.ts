@@ -8,6 +8,11 @@ import type { WorkflowIndex } from './indexes.js';
 import { MAX_FLEET_RPC_TIMEOUT_MS } from './lifecycle.js';
 import { boundedIntegerOption, strictIntegerSetting } from './validation.js';
 import {
+  type CallbackOidcConfig,
+  callbackOidcFromEnv,
+  validateCallbackOidcConfig,
+} from './callback-oidc.js';
+import {
   type DeploymentUrls,
   parseDeploymentUrls,
   validateDeploymentUrls,
@@ -39,10 +44,28 @@ export interface CelldWorldConfig {
    */
   fleetUrl?: string;
   /**
-   * Bearer secret shared with the worker (its WORLD_SECRET var).
+   * Bearer secret shared with the worker (its WORLD_SECRET var). Not needed,
+   * and not sent, with `tokenFile` or `getToken`.
    * Default: process.env.CELLD_WORLD_SECRET
    */
   secret?: string;
+  /**
+   * Workload identity for app → fleet calls, instead of `secret`: a file
+   * holding an OIDC token, such as a Kubernetes projected ServiceAccount
+   * token, sent as `Authorization: Bearer` and checked by the worker's
+   * WORLD_OIDC_* vars. Re-read as it rotates; never sent within a minute of
+   * its `exp`. Give it an audience of its own, not `callbackOidc.audience`.
+   * Default: process.env.CELLD_WORLD_TOKEN_FILE
+   */
+  tokenFile?: string;
+  /**
+   * Like `tokenFile`, for any other platform's workload identity (a
+   * metadata server, SPIFFE, CI OIDC): returns a current OIDC JWT. The
+   * result is cached until a minute before its `exp`, re-read every minute.
+   * Must settle within 10 seconds, or the read counts as failed. Takes
+   * precedence over `tokenFile`.
+   */
+  getToken?: () => Promise<string>;
   /**
    * Shared secret the fleet's Queue consumer sends with every flow-route
    * delivery as `x-workflow-callback-secret` (the worker's
@@ -53,6 +76,20 @@ export interface CelldWorldConfig {
    * Default: process.env.CELLD_CALLBACK_SECRET
    */
   callbackSecret?: string;
+  /**
+   * Workload identity (OIDC) for flow-route deliveries, instead of or
+   * alongside `callbackSecret`. The fleet's Queue consumer sends the token it
+   * reads from the worker's WORKFLOW_CALLBACK_TOKEN_URL as
+   * `Authorization: Bearer`; the flow route refuses (401) a delivery whose
+   * token is not signed by `issuer`'s keys, lacks `audience`, is expired, or
+   * names a subject outside `subjects`. When both are configured, either one
+   * is accepted. Either one makes the World declare `queueAuthMode: 'skip'`.
+   * Default: CELLD_CALLBACK_OIDC_ISSUER, CELLD_CALLBACK_OIDC_AUDIENCE,
+   * CELLD_CALLBACK_OIDC_SUBJECTS (comma-separated or a JSON array), and
+   * optional CELLD_CALLBACK_OIDC_JWKS_URL, CELLD_CALLBACK_OIDC_JWKS (inline
+   * JWKS JSON) or CELLD_CALLBACK_OIDC_JWKS_FILE.
+   */
+  callbackOidc?: CallbackOidcConfig;
   /**
    * Pre-built namespaces (used by tests and the in-process harness). When
    * provided, fleetUrl/secret are not used.
@@ -94,7 +131,10 @@ export interface CelldWorldConfig {
 export interface ResolvedCelldConfig {
   fleetUrl?: string;
   secret?: string;
+  tokenFile?: string;
+  getToken?: () => Promise<string>;
   callbackSecret?: string;
+  callbackOidc?: CallbackOidcConfig;
   env?: CelldWorldEnv;
   deploymentId: string;
   baseUrl?: string;
@@ -167,7 +207,13 @@ export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
   return {
     fleetUrl: config?.fleetUrl ?? process.env.CELLD_FLEET_URL,
     secret: config?.secret ?? process.env.CELLD_WORLD_SECRET,
+    tokenFile: (config?.tokenFile ?? process.env.CELLD_WORLD_TOKEN_FILE) || undefined,
+    getToken: config?.getToken,
     callbackSecret: (config?.callbackSecret ?? process.env.CELLD_CALLBACK_SECRET) || undefined,
+    callbackOidc:
+      config?.callbackOidc !== undefined
+        ? validateCallbackOidcConfig(config.callbackOidc)
+        : callbackOidcFromEnv(),
     env: config?.env,
     deploymentId: config?.deploymentId ?? process.env.CELLD_DEPLOYMENT_ID ?? 'celld-default',
     baseUrl: config?.baseUrl,

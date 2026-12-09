@@ -42,12 +42,34 @@
   // different sweep cadence is required; celld cron schedules are UTC.
   "triggers": { "crons": ["0 * * * *"] },
   "vars": {
-    // REQUIRED: bearer secret for the world's RPC and binary stream surface.
-    // Authenticated routes fail closed with 503 while this is empty. Inject the real value
-    // into vars in a private deployment copy of this config; never commit secrets.
+    // Bearer secret for the world's RPC and binary stream surface. REQUIRED
+    // unless WORLD_OIDC_* below is set; with both, either credential is
+    // accepted. Authenticated routes fail closed with 503 while neither is
+    // configured. Inject the real value into vars in a private deployment
+    // copy of this config; never commit secrets.
     "WORLD_SECRET": "",
+    // Optional workload identity (OIDC) for app calls: apps send a token
+    // (CELLD_WORLD_TOKEN_FILE) as `Authorization: Bearer`, checked against
+    // this issuer, audience, and subject allow-list (comma-separated or a
+    // JSON array). Use an audience of its own, not the callback audience.
+    "WORLD_OIDC_ISSUER": "",
+    "WORLD_OIDC_AUDIENCE": "",
+    "WORLD_OIDC_SUBJECTS": "",
+    // Optional: the issuer's JWKS URL (default: discovered from the issuer),
+    // or the key set itself as JSON for a fleet that cannot reach the issuer.
+    "WORLD_OIDC_JWKS_URL": "",
+    "WORLD_OIDC_JWKS": "",
+    // Credential the Queue consumer presents on the internal delivery RPC.
+    // Default: WORLD_SECRET. Set it (to the same value in the consumer's
+    // config) to run with WORLD_SECRET empty.
+    "QUEUE_DELIVERY_SECRET": "",
     // Optional: forwarded as x-workflow-callback-secret on queue deliveries.
     "WORKFLOW_CALLBACK_SECRET": "",
+    // Optional: URL of a workload identity token source (e.g. a sidecar serving
+    // the Pod's projected ServiceAccount token). Its OIDC JWT is forwarded as
+    // `Authorization: Bearer` on queue deliveries; apps verify it with
+    // CELLD_CALLBACK_OIDC_*.
+    "WORKFLOW_CALLBACK_TOKEN_URL": "",
     // Optional trusted JSON map of persisted deployment IDs to immutable app
     // callback URLs. Keep celld-default mapped to its original beta build.
     "WORKFLOW_DEPLOYMENT_URLS": "",

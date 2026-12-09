@@ -15,7 +15,7 @@ import {
   type StreamWriteResult,
 } from '../stream-protocol.js';
 import { FleetTransportError, reconstructError, type WireError } from './errors.js';
-import { resolveFleetTimeoutMs, type RpcTransport } from './rpc-client.js';
+import { fleetAuthorization, resolveFleetTimeoutMs, type RpcTransport } from './rpc-client.js';
 
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 const READ_ATTEMPTS = 3;
@@ -139,6 +139,7 @@ export async function writeStreamChunks(
   const url = new URL(streamUrl(transport, name));
   url.searchParams.set('runId', runId);
   const doFetch = transport.fetchImpl ?? fetch;
+  const authorization = await fleetAuthorization(transport);
 
   let response: Response;
   try {
@@ -146,7 +147,7 @@ export async function writeStreamChunks(
       method: 'POST',
       headers: {
         'content-type': STREAM_BATCH_CONTENT_TYPE,
-        authorization: `Bearer ${transport.secret}`,
+        authorization,
       },
       body,
       signal: requestSignal(timeoutMs),
@@ -191,11 +192,15 @@ export async function readStreamChunks(
   for (let attempt = 1; attempt <= READ_ATTEMPTS; attempt++) {
     if (signal?.aborted) throw aborted(signal);
     if (attempt > 1) await delayMs(100 * attempt + Math.random() * 200, signal);
+    // Per attempt, like RPC calls. A secret resolves synchronously, so the
+    // request still starts in this tick and sees a caller's abort at once.
+    const credential = fleetAuthorization(transport);
+    const authorization = typeof credential === 'string' ? credential : await credential;
     let response: Response;
     try {
       response = await doFetch(url, {
         method: 'GET',
-        headers: { authorization: `Bearer ${transport.secret}` },
+        headers: { authorization },
         signal: requestSignal(timeoutMs, signal),
       });
     } catch (error) {
