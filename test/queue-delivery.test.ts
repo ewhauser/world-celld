@@ -96,6 +96,25 @@ describe('internal Queue delivery', () => {
     },
   );
 
+  it('authenticates the consumer with QUEUE_DELIVERY_SECRET when it is set', async () => {
+    const { env } = setup();
+    env.QUEUE_DELIVERY_SECRET = 'delivery-secret';
+    await expect(deliverQueueMessage(env, 'secret', envelope, 1)).rejects.toThrow(/Unauthorized/);
+    expect(await deliverQueueMessage(env, 'delivery-secret', envelope, 1)).toEqual({
+      kind: 'complete',
+    });
+    delete env.WORLD_SECRET;
+    expect(await deliverQueueMessage(env, 'delivery-secret', envelope, 1)).toEqual({
+      kind: 'complete',
+    });
+  });
+
+  it('does not follow a redirect from the flow route', async () => {
+    const { env, callback } = setup();
+    await deliverQueueMessage(env, 'secret', envelope, 1);
+    expect(callback.mock.calls[0][1]?.redirect).toBe('manual');
+  });
+
   it('fails closed if the server secret is missing', async () => {
     const { env, get } = setup();
     delete env.WORLD_SECRET;
@@ -167,6 +186,16 @@ describe('internal Queue delivery', () => {
       expect(headers.get('authorization')).toBe(`Bearer ${TOKEN}`);
       // The secret still travels alongside, for an app that checks either.
       expect(headers.get('x-workflow-callback-secret')).toBe('callback-secret');
+    });
+
+    it('refuses a malformed token URL before claiming the message', async () => {
+      const { env, get, callback } = setup();
+      env.WORKFLOW_CALLBACK_TOKEN_URL = 'http://tokens.example/token';
+      await expect(deliverQueueMessage(env, 'secret', envelope, 1)).rejects.toThrow(
+        /WORKFLOW_CALLBACK_TOKEN_URL must use https/,
+      );
+      expect(get).not.toHaveBeenCalled();
+      expect(callback).not.toHaveBeenCalled();
     });
 
     it('sends no bearer header without a token URL', async () => {

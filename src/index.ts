@@ -10,9 +10,15 @@ import {
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type World,
 } from '@workflow/world';
-import { type CelldWorldConfig, type CelldWorldEnv, resolveConfig } from './config.js';
+import {
+  type CelldWorldConfig,
+  type CelldWorldEnv,
+  type ResolvedCelldConfig,
+  resolveConfig,
+} from './config.js';
 import { createRemoteEnv } from './remote/namespaces.js';
-import { callFleetRoute } from './remote/rpc-client.js';
+import { callFleetRoute, type RpcTransport } from './remote/rpc-client.js';
+import { createWorldTokenGetter } from './world-token.js';
 import { createQueue } from './queue.js';
 import { createStorage } from './storage.js';
 import { createStreamer, type CelldStreamer } from './streamer.js';
@@ -62,6 +68,28 @@ const REQUIRED_ENV_BINDINGS = [
   'WORKFLOW_STREAMS',
 ] as const satisfies readonly (keyof CelldWorldEnv)[];
 
+/**
+ * The fleet transport for a URL-based World: a token source when one is
+ * configured (workload identity), otherwise the shared secret.
+ */
+function fleetTransport(resolved: ResolvedCelldConfig, fleetUrl: string): RpcTransport {
+  const getToken = createWorldTokenGetter(
+    { tokenFile: resolved.tokenFile, getToken: resolved.getToken },
+    resolved.callbackOidc?.audience,
+  );
+  if (!getToken && !resolved.secret) {
+    throw new Error(
+      'world-celld: config.secret (or CELLD_WORLD_SECRET), or a token source ' +
+        '(config.tokenFile / CELLD_WORLD_TOKEN_FILE, or config.getToken), is required with fleetUrl',
+    );
+  }
+  return {
+    fleetUrl,
+    ...(getToken ? { getToken } : { secret: resolved.secret }),
+    timeoutMs: resolved.rpcTimeoutMs,
+  };
+}
+
 export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
   const resolved = resolveConfig(config);
 
@@ -76,23 +104,15 @@ export function createCelldWorld(config?: CelldWorldConfig): CelldWorld {
 
   if (!env) {
     if (resolved.fleetUrl) {
-      if (!resolved.secret) {
-        throw new Error(
-          'world-celld: config.secret (or CELLD_WORLD_SECRET) is required with fleetUrl',
-        );
-      }
-      env = createRemoteEnv({
-        fleetUrl: resolved.fleetUrl,
-        secret: resolved.secret,
-        timeoutMs: resolved.rpcTimeoutMs,
-      });
+      env = createRemoteEnv(fleetTransport(resolved, resolved.fleetUrl));
     }
   }
 
   if (!env) {
     throw new Error(
       'celld environment not configured. Provide config.fleetUrl + config.secret ' +
-        '(or CELLD_FLEET_URL / CELLD_WORLD_SECRET), or pass config.env with ' +
+        '(or CELLD_FLEET_URL / CELLD_WORLD_SECRET) or a token source ' +
+        '(config.tokenFile / CELLD_WORLD_TOKEN_FILE, or config.getToken), or pass config.env with ' +
         'WORKFLOW_DB, WORKFLOW_INDEX, WORKFLOW_QUEUE, WORKFLOW_STREAMS',
     );
   }
@@ -207,17 +227,12 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
   if (
     resolved.env ||
     (globalThis as { CELLD_ENV?: CelldWorldEnv }).CELLD_ENV ||
-    !resolved.fleetUrl ||
-    !resolved.secret
+    !resolved.fleetUrl
   ) {
     return createCelldWorld(config);
   }
 
-  const transport = {
-    fleetUrl: resolved.fleetUrl,
-    secret: resolved.secret,
-    timeoutMs: resolved.rpcTimeoutMs,
-  };
+  const transport = fleetTransport(resolved, resolved.fleetUrl);
   let active = false;
   let inBandFence = false;
   let eventFeed = false;
@@ -232,7 +247,7 @@ export async function createWorld(config?: CelldWorldConfig): Promise<CelldWorld
     eventFeed = capability?.eventFeed === true;
   } catch (error) {
     const status = (error as { status?: unknown }).status;
-    // A rejected secret is a configuration error; every later call would fail too.
+    // A rejected credential is a configuration error; every later call would fail too.
     if (status === 401 || status === 403) throw error;
     // A worker from before start Hooks (404) is still valid for ordinary runs.
     // Any other probe failure must not take the World down: leave atomic

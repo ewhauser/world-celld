@@ -46,6 +46,8 @@ export interface QueueConsumerEnv {
   WORKFLOW_QUEUE: QueueProducerBinding;
   WORLD_SERVICE: ServiceBinding;
   WORLD_SECRET?: string;
+  /** Credential for the delivery RPC to the primary worker. Default: WORLD_SECRET. */
+  QUEUE_DELIVERY_SECRET?: string;
 }
 
 function backoffSeconds(attempt: number): number {
@@ -90,15 +92,16 @@ async function consume(message: NativeQueueMessage, env: QueueConsumerEnv): Prom
 
   const attempt = (envelope.deliveryFailures ?? 0) + message.attempts;
   const deliveryCount = priorDeliveries(envelope) + message.attempts;
-  if (!env.WORLD_SECRET) {
-    console.error('world-celld Queue consumer missing WORLD_SECRET');
+  const deliverySecret = env.QUEUE_DELIVERY_SECRET || env.WORLD_SECRET;
+  if (!deliverySecret) {
+    console.error('world-celld Queue consumer missing QUEUE_DELIVERY_SECRET (or WORLD_SECRET)');
     message.retry({ delaySeconds: backoffSeconds(attempt) });
     return;
   }
 
   let response: Awaited<ReturnType<ServiceBinding['deliver']>>;
   try {
-    response = await env.WORLD_SERVICE.deliver(env.WORLD_SECRET, envelope, attempt, deliveryCount);
+    response = await env.WORLD_SERVICE.deliver(deliverySecret, envelope, attempt, deliveryCount);
   } catch (error) {
     console.error('world-celld Queue consumer could not reach the world service', error);
     message.retry({ delaySeconds: backoffSeconds(attempt) });

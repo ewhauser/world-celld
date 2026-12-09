@@ -424,18 +424,24 @@ export function createQueue(config: CelldQueueConfig): Queue & { start(): Promis
     (callbackOidc ? createCallbackTokenVerifier(callbackOidc) : undefined);
   // The in-process test pump cannot mint a workload identity token. With
   // OIDC alone it sends a random per-process secret instead, which never
-  // leaves this process and which only this queue's handler accepts.
-  const pumpSecret =
-    callbackSecret ??
-    (verifyCallbackToken
+  // leaves this process and which only this queue's handler accepts, and
+  // only in test mode: a production flow route accepts nothing but tokens.
+  const pumpOnlySecret =
+    callbackSecret === undefined && verifyCallbackToken
       ? Array.from(crypto.getRandomValues(new Uint8Array(32)), (byte) =>
           byte.toString(16).padStart(2, '0'),
         ).join('')
-      : undefined);
-  const authenticatesDeliveries = pumpSecret !== undefined;
+      : undefined;
+  const pumpSecret = callbackSecret ?? pumpOnlySecret;
+  const authenticatesDeliveries = callbackSecret !== undefined || verifyCallbackToken !== undefined;
   async function deliveryAuthorized(req: Request): Promise<boolean> {
     const presentedSecret = req.headers.get(CALLBACK_SECRET_HEADER);
-    if (pumpSecret && presentedSecret && (await timingSafeEqual(presentedSecret, pumpSecret))) {
+    const acceptedSecret = callbackSecret ?? (isTestMode() ? pumpOnlySecret : undefined);
+    if (
+      acceptedSecret &&
+      presentedSecret &&
+      (await timingSafeEqual(presentedSecret, acceptedSecret))
+    ) {
       return true;
     }
     if (!verifyCallbackToken) return false;

@@ -43,10 +43,27 @@ export interface CelldWorldConfig {
    */
   fleetUrl?: string;
   /**
-   * Bearer secret shared with the worker (its WORLD_SECRET var).
+   * Bearer secret shared with the worker (its WORLD_SECRET var). Not needed,
+   * and not sent, with `tokenFile` or `getToken`.
    * Default: process.env.CELLD_WORLD_SECRET
    */
   secret?: string;
+  /**
+   * Workload identity for app → fleet calls, instead of `secret`: a file
+   * holding an OIDC token, such as a Kubernetes projected ServiceAccount
+   * token, sent as `Authorization: Bearer` and checked by the worker's
+   * WORLD_OIDC_* vars. Re-read as it rotates; never sent within a minute of
+   * its `exp`. Give it an audience of its own, not `callbackOidc.audience`.
+   * Default: process.env.CELLD_WORLD_TOKEN_FILE
+   */
+  tokenFile?: string;
+  /**
+   * Like `tokenFile`, for any other platform's workload identity (a
+   * metadata server, SPIFFE, CI OIDC): returns a current OIDC JWT. The
+   * result is cached until a minute before its `exp`, re-read every minute.
+   * Takes precedence over `tokenFile`.
+   */
+  getToken?: () => Promise<string>;
   /**
    * Shared secret the fleet's Queue consumer sends with every flow-route
    * delivery as `x-workflow-callback-secret` (the worker's
@@ -66,8 +83,9 @@ export interface CelldWorldConfig {
    * names a subject outside `subjects`. When both are configured, either one
    * is accepted. Either one makes the World declare `queueAuthMode: 'skip'`.
    * Default: CELLD_CALLBACK_OIDC_ISSUER, CELLD_CALLBACK_OIDC_AUDIENCE,
-   * CELLD_CALLBACK_OIDC_SUBJECTS (comma-separated), and optional
-   * CELLD_CALLBACK_OIDC_JWKS_URL.
+   * CELLD_CALLBACK_OIDC_SUBJECTS (comma-separated or a JSON array), and
+   * optional CELLD_CALLBACK_OIDC_JWKS_URL, CELLD_CALLBACK_OIDC_JWKS (inline
+   * JWKS JSON) or CELLD_CALLBACK_OIDC_JWKS_FILE.
    */
   callbackOidc?: CallbackOidcConfig;
   /**
@@ -111,6 +129,8 @@ export interface CelldWorldConfig {
 export interface ResolvedCelldConfig {
   fleetUrl?: string;
   secret?: string;
+  tokenFile?: string;
+  getToken?: () => Promise<string>;
   callbackSecret?: string;
   callbackOidc?: CallbackOidcConfig;
   env?: CelldWorldEnv;
@@ -183,6 +203,8 @@ export function resolveConfig(config?: CelldWorldConfig): ResolvedCelldConfig {
   return {
     fleetUrl: config?.fleetUrl ?? process.env.CELLD_FLEET_URL,
     secret: config?.secret ?? process.env.CELLD_WORLD_SECRET,
+    tokenFile: (config?.tokenFile ?? process.env.CELLD_WORLD_TOKEN_FILE) || undefined,
+    getToken: config?.getToken,
     callbackSecret: (config?.callbackSecret ?? process.env.CELLD_CALLBACK_SECRET) || undefined,
     callbackOidc:
       config?.callbackOidc !== undefined

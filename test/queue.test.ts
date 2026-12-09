@@ -879,6 +879,17 @@ describe('Queue (celld native Queue integration)', () => {
         'x-workflow-callback-secret',
       );
       expect(sent).toMatch(/^[0-9a-f]{64}$/);
+      // Outside test mode, the production route does not accept it.
+      delete process.env.VITEST;
+      process.env.NODE_ENV = 'production';
+      expect(
+        (
+          await queueHandler(
+            vqsRequest(WORKFLOW_PAYLOAD, deliveryHeaders({ 'x-workflow-callback-secret': sent! })),
+          )
+        ).status,
+      ).toBe(401);
+      process.env.VITEST = 'true';
       // Another queue's pump secret is not accepted here.
       const other = oidcQueue().oidc;
       expect(

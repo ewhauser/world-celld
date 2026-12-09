@@ -41,7 +41,7 @@ import {
   type StreamWriteResult,
 } from '../stream-protocol.js';
 import { validateEventFeedRequest } from '../event-feed-protocol.js';
-import { authenticate } from './auth.js';
+import { authenticate, type WorldAuthEnv } from './auth.js';
 import { cellQueueClaim, runQueueClaim, type QueueClaimHandle } from './queue-claims.js';
 import { INDEX_OPERATIONS, type IndexOperation, validateIndexRequest } from './index-validation.js';
 import {
@@ -147,7 +147,7 @@ export interface QueueRunStub {
   }): Promise<void>;
 }
 
-export interface WorkerEnv {
+export interface WorkerEnv extends WorldAuthEnv {
   WORKFLOW_DB: DONamespaceLike;
   WORKFLOW_STREAMS: DONamespaceLike;
   WORKFLOW_RUN_CATALOG: DONamespaceLike;
@@ -155,7 +155,12 @@ export interface WorkerEnv {
   WORKFLOW_HOOK_IDS: DONamespaceLike;
   WORKFLOW_QUEUE: NativeQueueBindingLike;
   WORKFLOW_QUEUE_PAYLOADS?: QueuePayloadStore;
-  WORLD_SECRET?: string;
+  /**
+   * Shared by the Queue consumer and this worker for the internal delivery
+   * RPC (QueueDeliveryRpc). Default: WORLD_SECRET. Set it to run the RPC
+   * routes on WORLD_OIDC_* alone, with WORLD_SECRET empty.
+   */
+  QUEUE_DELIVERY_SECRET?: string;
   WORKFLOW_CALLBACK_SECRET?: string;
   /**
    * HTTP source of the workload identity token (an OIDC JWT) sent with every
@@ -440,7 +445,7 @@ export function createRouter(env: WorkerEnv) {
       });
     }
 
-    const auth = await authenticate(request, env.WORLD_SECRET);
+    const auth = await authenticate(request, env);
     if (!auth.ok) {
       return auth.response;
     }

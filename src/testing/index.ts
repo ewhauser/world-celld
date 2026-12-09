@@ -44,6 +44,7 @@ export async function startDevFleet(options: HarnessOptions = {}): Promise<DevFl
       ) => harness.deliverQueueMessage(secret, envelope, attempt, deliveryCount),
     },
     WORLD_SECRET: options.secret,
+    QUEUE_DELIVERY_SECRET: options.queueDeliverySecret,
   };
 
   function dispatch(message: PendingMessage): void {

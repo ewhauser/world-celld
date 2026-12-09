@@ -10,7 +10,7 @@ import {
 } from '../queue-protocol.js';
 import { queueDelayDeadline } from '../validation.js';
 import { timingSafeEqual } from './auth.js';
-import { callbackToken } from './callback-token.js';
+import { callbackToken, validateCallbackTokenUrl } from './callback-token.js';
 import { deliveryQueueClaim } from './queue-claims.js';
 import type { QueueRunStub, WorkerEnv } from './router.js';
 import { configuredDeploymentUrl, parseDeploymentUrls } from '../deployment-routing.js';
@@ -33,6 +33,8 @@ export type QueueDeliveryEnv = Pick<
   | 'WORKFLOW_DB'
   | 'WORKFLOW_QUEUE_PAYLOADS'
   | 'WORLD_SECRET'
+  | 'QUEUE_DELIVERY_SECRET'
+  | 'WORLD_OIDC_AUDIENCE'
   | 'WORKFLOW_CALLBACK_SECRET'
   | 'WORKFLOW_CALLBACK_TOKEN_URL'
   | 'WORKFLOW_DEPLOYMENT_URLS'
@@ -84,10 +86,15 @@ export async function deliverQueueMessage(
   attempt: unknown,
   deliveryCount?: unknown,
 ): Promise<QueueDeliveryResult> {
-  if (!env.WORLD_SECRET) throw new Error('WORLD_SECRET is not configured');
-  if (typeof secret !== 'string' || !secret || !(await timingSafeEqual(secret, env.WORLD_SECRET))) {
+  // The consumer's own credential for this internal hop: QUEUE_DELIVERY_SECRET
+  // lets WORLD_SECRET stay empty when the RPC routes run on OIDC alone.
+  const deliverySecret = env.QUEUE_DELIVERY_SECRET || env.WORLD_SECRET;
+  if (!deliverySecret) throw new Error('QUEUE_DELIVERY_SECRET (or WORLD_SECRET) is not configured');
+  if (typeof secret !== 'string' || !secret || !(await timingSafeEqual(secret, deliverySecret))) {
     throw new Error('Unauthorized Queue delivery');
   }
+  // A malformed token source is a configuration error: refuse before claiming.
+  if (env.WORKFLOW_CALLBACK_TOKEN_URL) validateCallbackTokenUrl(env.WORKFLOW_CALLBACK_TOKEN_URL);
   const envelope = validateNativeQueueEnvelope(input);
   if (!Number.isSafeInteger(attempt) || (attempt as number) < 1) {
     throw new TypeError('queue delivery attempt must be a positive safe integer');
@@ -266,11 +273,22 @@ export async function deliverQueueMessage(
       if (env.WORKFLOW_CALLBACK_TOKEN_URL) {
         // Read per attempt (it is cached): a long re-run chain outlives a token.
         // No token means no delivery: the error below leaves it for a retry.
-        headers.authorization = `Bearer ${await callbackToken(env.WORKFLOW_CALLBACK_TOKEN_URL)}`;
+        headers.authorization = `Bearer ${await callbackToken(
+          env.WORKFLOW_CALLBACK_TOKEN_URL,
+          env.WORLD_OIDC_AUDIENCE,
+        )}`;
       }
       const callback = await fetch(
         `${targetBaseUrl.replace(/\/$/, '')}/.well-known/workflow/v1/flow`,
-        { method: 'POST', headers, body, signal: AbortSignal.timeout(QUEUE_CALLBACK_TIMEOUT_MS) },
+        {
+          method: 'POST',
+          headers,
+          body,
+          // A redirect would carry the credentials to another origin: treat it
+          // as a failed delivery instead of following it.
+          redirect: 'manual',
+          signal: AbortSignal.timeout(QUEUE_CALLBACK_TIMEOUT_MS),
+        },
       );
       if (
         callback.ok ||

@@ -15,7 +15,7 @@ import {
   type StreamWriteResult,
 } from '../stream-protocol.js';
 import { FleetTransportError, reconstructError, type WireError } from './errors.js';
-import { resolveFleetTimeoutMs, type RpcTransport } from './rpc-client.js';
+import { fleetAuthorization, resolveFleetTimeoutMs, type RpcTransport } from './rpc-client.js';
 
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 const READ_ATTEMPTS = 3;
@@ -139,6 +139,7 @@ export async function writeStreamChunks(
   const url = new URL(streamUrl(transport, name));
   url.searchParams.set('runId', runId);
   const doFetch = transport.fetchImpl ?? fetch;
+  const authorization = await fleetAuthorization(transport);
 
   let response: Response;
   try {
@@ -146,7 +147,7 @@ export async function writeStreamChunks(
       method: 'POST',
       headers: {
         'content-type': STREAM_BATCH_CONTENT_TYPE,
-        authorization: `Bearer ${transport.secret}`,
+        authorization,
       },
       body,
       signal: requestSignal(timeoutMs),
@@ -185,6 +186,8 @@ export async function readStreamChunks(
   url.searchParams.set('maxBytes', String(request.maxBytes));
   url.searchParams.set('waitMs', String(request.waitMs));
   const doFetch = transport.fetchImpl ?? fetch;
+  const credential = fleetAuthorization(transport);
+  const authorization = typeof credential === 'string' ? credential : await credential;
   let lastError: unknown;
   let maxChunks = request.maxChunks;
 
@@ -195,7 +198,7 @@ export async function readStreamChunks(
     try {
       response = await doFetch(url, {
         method: 'GET',
-        headers: { authorization: `Bearer ${transport.secret}` },
+        headers: { authorization },
         signal: requestSignal(timeoutMs, signal),
       });
     } catch (error) {

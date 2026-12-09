@@ -17,6 +17,7 @@ describe('runtime configuration validation', () => {
     delete process.env.CELLD_CALLBACK_OIDC_AUDIENCE;
     delete process.env.CELLD_CALLBACK_OIDC_SUBJECTS;
     delete process.env.CELLD_CALLBACK_OIDC_JWKS_URL;
+    delete process.env.CELLD_WORLD_TOKEN_FILE;
     delete process.env.WORKFLOW_DEPLOYMENT_URLS;
     delete (globalThis as { CELLD_ENV?: CelldWorldEnv }).CELLD_ENV;
   });
@@ -167,6 +168,18 @@ describe('runtime configuration validation', () => {
         },
       }).queueAuthMode,
     ).toBe('skip');
+  });
+
+  it('accepts a token source instead of a secret with fleetUrl', () => {
+    expect(resolveConfig().tokenFile).toBeUndefined();
+    vi.stubEnv('CELLD_WORLD_TOKEN_FILE', '/var/run/world-celld/token');
+    expect(resolveConfig().tokenFile).toBe('/var/run/world-celld/token');
+    expect(() => createCelldWorld({ fleetUrl: 'http://fleet.test' })).not.toThrow();
+    vi.stubEnv('CELLD_WORLD_TOKEN_FILE', '');
+    expect(() =>
+      createCelldWorld({ fleetUrl: 'http://fleet.test', getToken: async () => 'x.y.z' }),
+    ).not.toThrow();
+    expect(() => createCelldWorld({ fleetUrl: 'http://fleet.test' })).toThrow(/token source/);
   });
 
   it('requires a secret whenever fleetUrl is configured', () => {

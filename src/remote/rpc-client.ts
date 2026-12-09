@@ -4,7 +4,10 @@ import { FLEET_IDEMPOTENT_ATTEMPTS, MAX_FLEET_RPC_TIMEOUT_MS } from '../lifecycl
 
 export interface RpcTransport {
   fleetUrl: string;
-  secret: string;
+  /** Bearer secret (the worker's WORLD_SECRET). Unused with `getToken`. */
+  secret?: string;
+  /** A current workload identity token (OIDC JWT) for the worker's WORLD_OIDC_* check. */
+  getToken?: () => Promise<string>;
   /** Per-attempt request deadline. Default: 30 seconds. */
   timeoutMs?: number;
   /** Injectable for tests. Default: globalThis.fetch */
@@ -24,6 +27,21 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 
 function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** The `Authorization` header value for a fleet request. */
+/**
+ * The Authorization header for a fleet call. A secret resolves synchronously,
+ * so secret-authenticated calls start their request in the same tick as
+ * before; only a token source makes the caller wait.
+ */
+export function fleetAuthorization(transport: RpcTransport): string | Promise<string> {
+  if (transport.getToken) {
+    const getToken = transport.getToken;
+    return (async () => `Bearer ${await getToken()}`)();
+  }
+  if (transport.secret) return `Bearer ${transport.secret}`;
+  throw new Error('world-celld: no fleet credential (secret or token source) is configured');
 }
 
 export function resolveFleetTimeoutMs(transport: RpcTransport): number {
@@ -71,6 +89,7 @@ export async function callFleetRoute<T>(
   const url = `${transport.fleetUrl.replace(/\/$/, '')}${path}`;
   const attempts = opts?.idempotent ? FLEET_IDEMPOTENT_ATTEMPTS : 1;
   const timeoutMs = resolveFleetTimeoutMs(transport);
+  const authorization = await fleetAuthorization(transport);
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -83,7 +102,7 @@ export async function callFleetRoute<T>(
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          authorization: `Bearer ${transport.secret}`,
+          authorization,
         },
         body: rpcStringify(args),
         signal: opts?.signal

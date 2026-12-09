@@ -268,6 +268,39 @@ describe('remote RPC client regressions', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(FLEET_IDEMPOTENT_ATTEMPTS);
   });
 
+  it('sends the token source instead of the secret, read per call', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => rpcResponse({ ok: true, value: null }));
+    const getToken = vi
+      .fn<() => Promise<string>>()
+      .mockResolvedValueOnce('first.token.value')
+      .mockResolvedValueOnce('second.token.value');
+    const transport = { fleetUrl: 'http://fleet.test', secret: 'unused', getToken, fetchImpl };
+
+    await callDO(transport, 'runs', 'run', 'getRun', [], { idempotent: true });
+    await callDO(transport, 'runs', 'run', 'getRun', [], { idempotent: true });
+
+    const headers = fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers));
+    expect(headers.map((h) => h.get('authorization'))).toEqual([
+      'Bearer first.token.value',
+      'Bearer second.token.value',
+    ]);
+  });
+
+  it('fails a call, without sending it, when the token source fails', async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const transport = {
+      fleetUrl: 'http://fleet.test',
+      getToken: async () => {
+        throw new Error('token file missing');
+      },
+      fetchImpl,
+    };
+    await expect(callDO(transport, 'runs', 'run', 'getRun', [])).rejects.toThrow(
+      /token file missing/,
+    );
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('makes one namespace attempt for commit-ambiguous RunDO mutations', async () => {
     const committedMethods: string[] = [];
     const fetchImpl = vi.fn<typeof fetch>(async (input) => {
