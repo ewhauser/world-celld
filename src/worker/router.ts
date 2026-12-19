@@ -186,6 +186,13 @@ export interface WorkerEnv extends WorldAuthEnv {
    * CELLD_CALLBACK_OIDC_*.
    */
   WORKFLOW_CALLBACK_TOKEN_URL?: string;
+  /**
+   * JSON object mapping a delivery origin (after WORKFLOW_DEPLOYMENT_URLS
+   * routing) to its own token source, for a fleet serving apps that each
+   * accept only their own audience. An unlisted origin gets no bearer token.
+   * Exclusive with WORKFLOW_CALLBACK_TOKEN_URL.
+   */
+  WORKFLOW_CALLBACK_TOKEN_URLS?: string;
   WORKFLOW_DEPLOYMENT_URLS?: string;
   WORKFLOW_RETENTION_MS?: string | number;
   WORKFLOW_RETENTION_BATCH_SIZE?: string | number;

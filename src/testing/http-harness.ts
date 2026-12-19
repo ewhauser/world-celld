@@ -53,6 +53,11 @@ export interface HarnessOptions {
    * reads the OIDC token it sends as `Authorization: Bearer`.
    */
   callbackTokenUrl?: string;
+  /**
+   * The worker's WORKFLOW_CALLBACK_TOKEN_URLS var: a token URL per delivery
+   * origin, as an object (serialized to JSON) or a JSON string.
+   */
+  callbackTokenUrls?: Record<string, string> | string;
   /** The worker's WORLD_OIDC_* vars: verify app tokens on the RPC routes. */
   worldOidc?: {
     issuer: string;
@@ -126,6 +131,10 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     WORLD_SECRET: options.secret,
     WORKFLOW_CALLBACK_SECRET: options.callbackSecret,
     WORKFLOW_CALLBACK_TOKEN_URL: options.callbackTokenUrl,
+    WORKFLOW_CALLBACK_TOKEN_URLS:
+      typeof options.callbackTokenUrls === 'object'
+        ? JSON.stringify(options.callbackTokenUrls)
+        : options.callbackTokenUrls,
     QUEUE_DELIVERY_SECRET: options.queueDeliverySecret,
     WORLD_OIDC_ISSUER: options.worldOidc?.issuer,
     WORLD_OIDC_AUDIENCE: options.worldOidc?.audience,

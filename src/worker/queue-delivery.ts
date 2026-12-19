@@ -11,7 +11,7 @@ import {
 } from '../queue-protocol.js';
 import { queueDelayDeadline } from '../validation.js';
 import { timingSafeEqual } from './auth.js';
-import { callbackToken, validateCallbackTokenUrl } from './callback-token.js';
+import { callbackToken, callbackTokenSources, callbackTokenUrlFor } from './callback-token.js';
 import { deliveryQueueClaim } from './queue-claims.js';
 import type { QueueRunStub, WorkerEnv } from './router.js';
 import { configuredDeploymentUrl, parseDeploymentUrls } from '../deployment-routing.js';
@@ -38,6 +38,7 @@ export type QueueDeliveryEnv = Pick<
   | 'WORLD_OIDC_AUDIENCE'
   | 'WORKFLOW_CALLBACK_SECRET'
   | 'WORKFLOW_CALLBACK_TOKEN_URL'
+  | 'WORKFLOW_CALLBACK_TOKEN_URLS'
   | 'WORKFLOW_DEPLOYMENT_URLS'
 >;
 
@@ -109,7 +110,7 @@ export async function deliverQueueMessage(
     throw new Error(UNAUTHORIZED_QUEUE_DELIVERY);
   }
   // A malformed token source is a configuration error: refuse before claiming.
-  if (env.WORKFLOW_CALLBACK_TOKEN_URL) validateCallbackTokenUrl(env.WORKFLOW_CALLBACK_TOKEN_URL);
+  const tokenSources = callbackTokenSources(env);
   const envelope = validateNativeQueueEnvelope(input);
   if (!Number.isSafeInteger(attempt) || (attempt as number) < 1) {
     throw new TypeError('queue delivery attempt must be a positive safe integer');
@@ -270,6 +271,9 @@ export async function deliverQueueMessage(
       }
       targetBaseUrl = configuredDeploymentUrl(deploymentUrls, pinnedId);
     }
+    // Chosen by the resolved destination: each app accepts only a token for
+    // its own audience, and a token sent to one app must not reach another.
+    const tokenUrl = callbackTokenUrlFor(tokenSources, targetBaseUrl);
 
     const invocationStartedAt = Date.now();
     let count = deliveryCount as number | undefined;
@@ -285,13 +289,10 @@ export async function deliverQueueMessage(
       if (env.WORKFLOW_CALLBACK_SECRET) {
         headers[CALLBACK_SECRET_HEADER] = env.WORKFLOW_CALLBACK_SECRET;
       }
-      if (env.WORKFLOW_CALLBACK_TOKEN_URL) {
+      if (tokenUrl) {
         // Read per attempt (it is cached): a long re-run chain outlives a token.
         // No token means no delivery: the error below leaves it for a retry.
-        headers.authorization = `Bearer ${await callbackToken(
-          env.WORKFLOW_CALLBACK_TOKEN_URL,
-          env.WORLD_OIDC_AUDIENCE,
-        )}`;
+        headers.authorization = `Bearer ${await callbackToken(tokenUrl, env.WORLD_OIDC_AUDIENCE)}`;
       }
       const callback = await fetch(
         `${targetBaseUrl.replace(/\/$/, '')}/.well-known/workflow/v1/flow`,
