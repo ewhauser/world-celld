@@ -356,6 +356,7 @@ jobs:
               npm pack "@ewhauser/world-celld@$RELEASE_VERSION" \
                 --json \
                 --ignore-scripts \
+                --prefer-online \
                 --pack-destination "$READBACK_DIRECTORY" >/dev/null
               cmp \
                 <(gzip -dc "./release-artifacts/$RELEASE_TARBALL") \
@@ -387,11 +388,26 @@ jobs:
         env:
           EXPECTED_INTEGRITY: ${{ steps.publish.outputs.integrity }}
         run: |
-          mkdir registry-artifacts
-          npm pack "@ewhauser/world-celld@$RELEASE_VERSION" \
-            --json \
-            --ignore-scripts \
-            --pack-destination registry-artifacts > registry-pack.json
+          # `npm view` reads the full package document, but `npm pack`
+          # resolves through the abbreviated install metadata, which the
+          # registry caches separately and can expose minutes later. Retry
+          # until it resolves, revalidating npm's local cache each time.
+          for attempt in {1..60}; do
+            rm -rf registry-artifacts
+            mkdir registry-artifacts
+            if npm pack "@ewhauser/world-celld@$RELEASE_VERSION" \
+              --json \
+              --ignore-scripts \
+              --prefer-online \
+              --pack-destination registry-artifacts > registry-pack.json; then
+              break
+            fi
+            if test "$attempt" -eq 60; then
+              echo "npm pack could not resolve $RELEASE_VERSION within ten minutes" >&2
+              exit 1
+            fi
+            sleep 10
+          done
           node --input-type=module <<'EOF'
           import { readFileSync } from 'node:fs';
           const [pack] = JSON.parse(readFileSync('registry-pack.json', 'utf8'));
