@@ -70,6 +70,12 @@
     // `Authorization: Bearer` on queue deliveries; apps verify it with
     // CELLD_CALLBACK_OIDC_*.
     "WORKFLOW_CALLBACK_TOKEN_URL": "",
+    // Optional, instead of WORKFLOW_CALLBACK_TOKEN_URL (set both and every
+    // delivery fails): a JSON object mapping each delivery origin to its own
+    // token source, for a fleet serving apps with different callback
+    // audiences, e.g. {"https://app-a.internal": "http://127.0.0.1:9095/a"}.
+    // An unlisted origin gets no bearer token.
+    "WORKFLOW_CALLBACK_TOKEN_URLS": "",
     // Optional trusted JSON map of persisted deployment IDs to immutable app
     // callback URLs. Keep celld-default mapped to its original beta build.
     "WORKFLOW_DEPLOYMENT_URLS": "",

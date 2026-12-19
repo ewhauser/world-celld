@@ -16,6 +16,11 @@ const envelope: NativeQueueEnvelope = {
   payloadKey: 'workflow-queue/wrun_delivery/msg_delivery',
 };
 
+function tokenWithAudience(audience: string): string {
+  const claims = btoa(`{"exp":10000,"aud":"${audience}"}`);
+  return `${btoa('{"alg":"RS256"}')}.${claims}.sig`.replace(/=/g, '');
+}
+
 function urlOf(input: string | URL | Request): string {
   return typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
 }
@@ -225,6 +230,135 @@ describe('internal Queue delivery', () => {
       expect(claim.releaseInflight).toHaveBeenCalled();
       expect(claim.completeQueueMessage).not.toHaveBeenCalled();
       expect(store.delete).not.toHaveBeenCalled();
+    });
+
+    describe('per delivery origin (WORKFLOW_CALLBACK_TOKEN_URLS)', () => {
+      const TOKEN_URL_A = 'http://127.0.0.1:9095/tokens/a';
+      const TOKEN_URL_B = 'http://127.0.0.1:9095/tokens/b';
+      const TOKENS: Record<string, string> = {
+        [TOKEN_URL_A]: tokenWithAudience('a'),
+        [TOKEN_URL_B]: tokenWithAudience('b'),
+      };
+      const urls = JSON.stringify({
+        'https://a.internal': TOKEN_URL_A,
+        'https://b.internal:8443': TOKEN_URL_B,
+      });
+
+      function to(targetBaseUrl: string): NativeQueueEnvelope {
+        return { ...envelope, targetBaseUrl };
+      }
+
+      function deliveryHeaders(callback: ReturnType<typeof setup>['callback']): Headers {
+        const delivery = callback.mock.calls.find(([input]) => !(urlOf(input) in TOKENS));
+        return new Headers(delivery?.[1]?.headers);
+      }
+
+      function serveTokens(callback: ReturnType<typeof setup>['callback']) {
+        callback.mockImplementation(async (input) => {
+          const token = TOKENS[urlOf(input)];
+          return token ? new Response(token) : new Response(null, { status: 204 });
+        });
+      }
+
+      it.each([
+        ['https://a.internal/', TOKEN_URL_A],
+        ['https://a.internal/base/path', TOKEN_URL_A],
+        ['https://b.internal:8443', TOKEN_URL_B],
+      ])('sends a delivery to %s the token from %s', async (target, tokenUrl) => {
+        const { env, callback } = setup();
+        env.WORKFLOW_CALLBACK_TOKEN_URLS = urls;
+        serveTokens(callback);
+
+        expect(await deliverQueueMessage(env, 'secret', to(target), 1)).toEqual({
+          kind: 'complete',
+        });
+        expect(deliveryHeaders(callback).get('authorization')).toBe(`Bearer ${TOKENS[tokenUrl]}`);
+        expect(callback.mock.calls.map(([input]) => urlOf(input))).not.toContain(
+          tokenUrl === TOKEN_URL_A ? TOKEN_URL_B : TOKEN_URL_A,
+        );
+      });
+
+      it.each(['https://c.internal', 'http://a.internal', 'https://b.internal'])(
+        'sends no bearer to the unlisted origin %s, only the callback secret',
+        async (target) => {
+          const { env, callback } = setup();
+          env.WORKFLOW_CALLBACK_TOKEN_URLS = urls;
+          serveTokens(callback);
+
+          expect(await deliverQueueMessage(env, 'secret', to(target), 1)).toEqual({
+            kind: 'complete',
+          });
+          expect(callback).toHaveBeenCalledTimes(1);
+          const headers = deliveryHeaders(callback);
+          expect(headers.has('authorization')).toBe(false);
+          expect(headers.get('x-workflow-callback-secret')).toBe('callback-secret');
+        },
+      );
+
+      it('chooses the token by the origin WORKFLOW_DEPLOYMENT_URLS routes to', async () => {
+        const { env, callback } = setup();
+        env.WORKFLOW_CALLBACK_TOKEN_URLS = urls;
+        env.WORKFLOW_DEPLOYMENT_URLS = JSON.stringify({
+          'celld-default': 'https://b.internal:8443',
+        });
+        serveTokens(callback);
+
+        await deliverQueueMessage(env, 'secret', to('https://a.internal'), 1);
+        expect(deliveryHeaders(callback).get('authorization')).toBe(
+          `Bearer ${TOKENS[TOKEN_URL_B]}`,
+        );
+      });
+
+      it('fails only the destination whose token source fails', async () => {
+        const { env, callback } = setup();
+        env.WORKFLOW_CALLBACK_TOKEN_URLS = urls;
+        callback.mockImplementation(async (input) => {
+          const url = urlOf(input);
+          if (url === TOKEN_URL_A) return new Response('down', { status: 503 });
+          if (url === TOKEN_URL_B) return new Response(TOKENS[TOKEN_URL_B]);
+          return new Response(null, { status: 204 });
+        });
+
+        await expect(
+          deliverQueueMessage(env, 'secret', to('https://a.internal'), 1),
+        ).rejects.toThrow(/callback token source returned 503/);
+        expect(await deliverQueueMessage(env, 'secret', to('https://b.internal:8443'), 1)).toEqual({
+          kind: 'complete',
+        });
+        expect(deliveryHeaders(callback).get('authorization')).toBe(
+          `Bearer ${TOKENS[TOKEN_URL_B]}`,
+        );
+      });
+
+      it.each([
+        ['invalid JSON', { WORKFLOW_CALLBACK_TOKEN_URLS: '{' }, /must be a JSON object/],
+        ['an array', { WORKFLOW_CALLBACK_TOKEN_URLS: '[]' }, /must be a JSON object/],
+        [
+          'a key with a path',
+          { WORKFLOW_CALLBACK_TOKEN_URLS: JSON.stringify({ 'https://a.internal/x': TOKEN_URL_A }) },
+          /must be an origin/,
+        ],
+        [
+          'an insecure token URL',
+          {
+            WORKFLOW_CALLBACK_TOKEN_URLS: JSON.stringify({
+              'https://a.internal': 'http://tokens.example/a',
+            }),
+          },
+          /must use https/,
+        ],
+        [
+          'both vars set',
+          { WORKFLOW_CALLBACK_TOKEN_URLS: urls, WORKFLOW_CALLBACK_TOKEN_URL: TOKEN_URL_A },
+          /not both/,
+        ],
+      ])('refuses %s before claiming the message', async (_name, vars, error) => {
+        const { env, get, callback } = setup();
+        Object.assign(env, vars);
+        await expect(deliverQueueMessage(env, 'secret', envelope, 1)).rejects.toThrow(error);
+        expect(get).not.toHaveBeenCalled();
+        expect(callback).not.toHaveBeenCalled();
+      });
     });
   });
 

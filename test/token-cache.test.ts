@@ -7,6 +7,9 @@ import {
 } from '../src/token-cache.js';
 import {
   callbackToken,
+  callbackTokenSources,
+  callbackTokenUrlFor,
+  parseCallbackTokenUrls,
   resetCallbackTokenCache,
   validateCallbackTokenUrl,
 } from '../src/worker/callback-token.js';
@@ -293,6 +296,82 @@ describe('worker callback token source', () => {
       expect(() => validateCallbackTokenUrl(url)).toThrow(/WORKFLOW_CALLBACK_TOKEN_URL/);
     },
   );
+});
+
+describe('worker callback token sources per delivery origin', () => {
+  it('normalizes origin keys', () => {
+    const urls = parseCallbackTokenUrls(
+      JSON.stringify({
+        'HTTP://App-A.svc.cluster.local/': 'http://127.0.0.1:9095/a',
+        'https://app-b.internal:443': 'https://tokens.internal/b',
+      }),
+    );
+    expect([...urls]).toEqual([
+      ['http://app-a.svc.cluster.local', 'http://127.0.0.1:9095/a'],
+      ['https://app-b.internal', 'https://tokens.internal/b'],
+    ]);
+  });
+
+  it.each([
+    ['https://a.internal/path', /must be an origin/],
+    ['https://a.internal?', /must be an origin/],
+    ['https://a.internal/?x=1', /must be an origin/],
+    ['https://a.internal#', /must be an origin/],
+    ['https://user:pw@a.internal', /must be an origin/],
+    ['ftp://a.internal', /must be an origin/],
+    ['a.internal', /must be an absolute origin/],
+  ])('refuses the key %s', (key, error) => {
+    expect(() =>
+      parseCallbackTokenUrls(JSON.stringify({ [key]: 'http://127.0.0.1:9095/a' })),
+    ).toThrow(error);
+  });
+
+  it('refuses two keys for one origin', () => {
+    expect(() =>
+      parseCallbackTokenUrls(
+        JSON.stringify({
+          'https://a.internal': 'https://t/a',
+          'https://A.internal/': 'https://t/b',
+        }),
+      ),
+    ).toThrow(/more than once/);
+  });
+
+  it.each([[42], [''], ['http://tokens.internal/a'], ['https://u:p@tokens.internal/a']])(
+    'refuses the token URL %j',
+    (url) => {
+      expect(() => parseCallbackTokenUrls(JSON.stringify({ 'https://a.internal': url }))).toThrow(
+        /WORKFLOW_CALLBACK_TOKEN_URLS\["https:\/\/a.internal"\]/,
+      );
+    },
+  );
+
+  it('picks a source by the target origin, and none for an unlisted one', () => {
+    const sources = callbackTokenSources({
+      WORKFLOW_CALLBACK_TOKEN_URLS: JSON.stringify({ 'https://a.internal': 'https://t/a' }),
+    });
+    expect(callbackTokenUrlFor(sources, 'https://a.internal/base/')).toBe('https://t/a');
+    expect(callbackTokenUrlFor(sources, 'https://a.internal:8443')).toBeUndefined();
+    expect(callbackTokenUrlFor(sources, 'https://b.internal')).toBeUndefined();
+  });
+
+  it('keeps WORKFLOW_CALLBACK_TOKEN_URL for every destination', () => {
+    const sources = callbackTokenSources({ WORKFLOW_CALLBACK_TOKEN_URL: 'https://t/one' });
+    expect(callbackTokenUrlFor(sources, 'https://a.internal')).toBe('https://t/one');
+    expect(callbackTokenUrlFor(sources, 'https://b.internal')).toBe('https://t/one');
+  });
+
+  it('treats empty vars as unset, and refuses both set', () => {
+    expect(
+      callbackTokenSources({ WORKFLOW_CALLBACK_TOKEN_URL: '', WORKFLOW_CALLBACK_TOKEN_URLS: '' }),
+    ).toBeUndefined();
+    expect(() =>
+      callbackTokenSources({
+        WORKFLOW_CALLBACK_TOKEN_URL: 'https://t/one',
+        WORKFLOW_CALLBACK_TOKEN_URLS: '{}',
+      }),
+    ).toThrow(/not both/);
+  });
 });
 
 describe('app fleet token source', () => {

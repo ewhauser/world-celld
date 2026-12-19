@@ -305,7 +305,7 @@ on OIDC, no long-lived secret is copied into any app.
 | Direction                           | Who presents a token | From                                                  | Who verifies it    | With                                     |
 | ----------------------------------- | -------------------- | ----------------------------------------------------- | ------------------ | ---------------------------------------- |
 | app → fleet (RPC, streams)          | the app              | `CELLD_WORLD_TOKEN_FILE` / `tokenFile`, or `getToken` | the primary worker | `vars.WORLD_OIDC_*`                      |
-| fleet → app (flow-route deliveries) | the Queue consumer   | `vars.WORKFLOW_CALLBACK_TOKEN_URL`                    | the app            | `CELLD_CALLBACK_OIDC_*` / `callbackOidc` |
+| fleet → app (flow-route deliveries) | the Queue consumer   | `vars.WORKFLOW_CALLBACK_TOKEN_URL` or `_URLS`         | the app            | `CELLD_CALLBACK_OIDC_*` / `callbackOidc` |
 
 Both directions send the token as `Authorization: Bearer <token>`. The holder
 re-reads its token at least once a minute and never sends one within a minute
@@ -366,6 +366,26 @@ and the consumer falls back to `WORLD_SECRET` if the primary refuses
 - On the primary worker, `vars.WORKFLOW_CALLBACK_TOKEN_URL` names an HTTP
   source of the token: HTTPS, or HTTP to a loopback host. When no token can be
   read, the delivery is not attempted and the message is retried.
+- A fleet that delivers to several apps, each accepting only a token for its
+  own audience, sets `vars.WORKFLOW_CALLBACK_TOKEN_URLS` instead: a JSON
+  object mapping each delivery origin to its own token source.
+
+  ```json
+  {
+    "http://app-a.apps.svc.cluster.local": "http://127.0.0.1:9095/tokens/app-a",
+    "http://app-b.apps.svc.cluster.local": "http://127.0.0.1:9095/tokens/app-b"
+  }
+  ```
+
+  A delivery's origin is that of its target after `WORKFLOW_DEPLOYMENT_URLS`
+  routing. Keys must be bare origins (no path, query or credentials); values
+  follow the same rules as `WORKFLOW_CALLBACK_TOKEN_URL`. A delivery to an
+  origin the map does not list carries no `Authorization` header, never
+  another app's token, though it still carries `WORKFLOW_CALLBACK_SECRET` when
+  that is set. A failing token source holds back only its own destination's
+  deliveries. Setting both variables, invalid JSON, a key that is not an
+  origin or an insecure token URL fails every delivery before it is claimed.
+
 - On the app, `CELLD_CALLBACK_OIDC_ISSUER`, `CELLD_CALLBACK_OIDC_AUDIENCE`,
   and `CELLD_CALLBACK_OIDC_SUBJECTS`, or
   `createCelldWorld({ callbackOidc: { issuer, audience, subjects } })`, make
@@ -677,6 +697,7 @@ The deployed worker also accepts these celld variables:
 | `QUEUE_DELIVERY_SECRET`                                           | `WORLD_SECRET` | Queue consumer's credential on the internal delivery RPC (set in both worker configs)                |
 | `WORKFLOW_CALLBACK_SECRET`                                        | none           | Sent with deliveries as `x-workflow-callback-secret`; apps check it with `CELLD_CALLBACK_SECRET`     |
 | `WORKFLOW_CALLBACK_TOKEN_URL`                                     | none           | Source of the OIDC token sent as `Authorization: Bearer`; apps check it with `CELLD_CALLBACK_OIDC_*` |
+| `WORKFLOW_CALLBACK_TOKEN_URLS`                                    | none           | JSON map of delivery origin to token source, instead of `WORKFLOW_CALLBACK_TOKEN_URL`                |
 | `WORKFLOW_DEPLOYMENT_URLS`                                        | unset          | JSON map of pinned deployment IDs to callback URLs                                                   |
 | `WORKFLOW_RETENTION_MS`                                           | `0`            | Maximum run age from creation; includes active runs                                                  |
 | `WORKFLOW_RETENTION_BATCH_SIZE`                                   | `128`          | Runs admitted by each cron sweep (maximum `1000`)                                                    |
