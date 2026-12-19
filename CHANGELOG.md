@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.13.0 (2026-12-19)
+
+## What's Changed
+* ci: wait up to ten minutes for npm to expose a published version by @ewhauser in https://github.com/ewhauser/world-celld/pull/126
+* feat: choose the callback token per delivery origin (WORKFLOW_CALLBACK_TOKEN_URLS) by @ewhauser in https://github.com/ewhauser/world-celld/pull/129
+
+
+**Full Changelog**: https://github.com/ewhauser/world-celld/compare/v0.12.0...v0.13.0
+
 ## 0.12.0 (2026-12-09)
 
 ## What's Changed
