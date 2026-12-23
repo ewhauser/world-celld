@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.13.1 (2026-12-23)
+
+## What's Changed
+* ci: retry the registry read-back until npm pack resolves the release by @ewhauser in https://github.com/ewhauser/world-celld/pull/130
+* chore(deps): bump hono from 4.13.16 to 4.13.26 by @dependabot[bot] in https://github.com/ewhauser/world-celld/pull/132
+
+
+**Full Changelog**: https://github.com/ewhauser/world-celld/compare/v0.13.0...v0.13.1
+
 ## 0.13.0 (2026-12-19)
 
 ## What's Changed
